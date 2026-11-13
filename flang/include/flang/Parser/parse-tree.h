@@ -3487,11 +3487,34 @@ struct CompilerDirective {
   EMPTY_CLASS(IVDep);
   EMPTY_CLASS(Simd);
   EMPTY_CLASS(Unrecognized);
+  // !DIR$ prefix ... or !$prefix ... for a prefix that a plugin registered
+  // (flang/Support/PluginDirectives.h). The plugin parses the text after the
+  // prefix; this is what it found: the directive's keyword, what it applies
+  // to, and its values, each parsed by flang as the kind the plugin asked
+  // for. Module files hold the canonical form `!dir$ prefix keyword(args)`.
+  struct Plugin {
+    // A COMMON block, /name/.
+    WRAPPER_CLASS(CommonBlock, Name);
+    ENUM_CLASS(Kind, Procedure, Variable, Entity, Integer, Real, String)
+    ENUM_CLASS(Subject, Entities, NextLoop)
+    struct Arg {
+      TUPLE_CLASS_BOILERPLATE(Arg);
+      // The keyword (empty: positional), what the value must be, and the
+      // value: a name, a COMMON block, or a constant expression.
+      std::tuple<std::string, Kind,
+          std::variant<Name, CommonBlock, common::Indirection<Expr>>>
+          t;
+    };
+    TUPLE_CLASS_BOILERPLATE(Plugin);
+    // The prefix, the keyword (empty if the plugin reported an error), what
+    // the directive applies to, and its values.
+    std::tuple<Name, std::string, Subject, std::list<Arg>> t;
+  };
   CharBlock source;
   std::variant<std::list<IgnoreTKR>, LoopCount, std::list<AssumeAligned>,
       VectorAlways, VectorLength, std::list<NameValue>, Unroll, UnrollAndJam,
       Unrecognized, NoVector, NoUnroll, NoUnrollAndJam, ForceInline, Inline,
-      NoInline, InlineAlways, Prefetch, IVDep, Simd>
+      NoInline, InlineAlways, Prefetch, IVDep, Simd, Plugin>
       u;
 };
 

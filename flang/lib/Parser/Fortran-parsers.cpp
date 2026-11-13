@@ -38,6 +38,7 @@
 #include "type-parser-implementation.h"
 #include "flang/Parser/parse-tree.h"
 #include "flang/Parser/user-state.h"
+#include "flang/Support/PluginDirectives.h"
 
 namespace Fortran::parser {
 
@@ -1395,8 +1396,228 @@ constexpr auto inlinealwaysDir{
 constexpr auto inlineDir{"INLINE" >> construct<CompilerDirective::Inline>()};
 constexpr auto ivdep{"IVDEP" >> construct<CompilerDirective::IVDep>()};
 constexpr auto simd{"SIMD" >> construct<CompilerDirective::Simd>()};
+// The prefix of a directive defined by a plugin: a name that a plugin
+// registered (flang/Support/PluginDirectives.h).
+struct PluginDirectivePrefix {
+  using resultType = Name;
+  constexpr PluginDirectivePrefix() {}
+  std::optional<Name> Parse(ParseState &state) const {
+    ParseState start{state};
+    if (std::optional<Name> n{name.Parse(state)}) {
+      std::string text{n->ToString()};
+      if (common::lookupPluginDirectives(text)) {
+        return n;
+      }
+      // Fixed form directives lose their blanks, so that the prefix runs
+      // into the keyword ("enzymeinactive"): take the longest registered
+      // prefix of the name.
+      if (state.inFixedForm()) {
+        for (std::size_t len{text.size() - 1}; len > 0; --len) {
+          if (common::lookupPluginDirectives(
+                  std::string_view{text}.substr(0, len))) {
+            state = std::move(start);
+            space.Parse(state);
+            const char *begin{state.GetLocation()};
+            state.UncheckedAdvance(len);
+            return Name{CharBlock{begin, len}};
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  }
+};
+
+using PluginArg = CompilerDirective::Plugin::Arg;
+using PluginValue =
+    std::variant<Name, CompilerDirective::Plugin::CommonBlock, common::Indirection<Expr>>;
+using PluginKind = CompilerDirective::Plugin::Kind;
+
+// The canonical form of module files:
+//   plugin prefix keyword [( [value,]... [name = value]... )]
+// A positional value is a subject or a loop variable; a name or a COMMON
+// block is an Entity, and anything else a constant (written folded).
+constexpr auto canonicalPluginValue{
+    construct<PluginValue>(
+        construct<CompilerDirective::Plugin::CommonBlock>("/" >> name / "/")) ||
+    construct<PluginValue>(name / lookAhead(","_tok || ")"_tok)) ||
+    construct<PluginValue>(indirect(expr))};
+static PluginArg MakeCanonicalPluginArg(
+    std::optional<Name> &&keyword, PluginValue &&value) {
+  PluginKind kind{std::holds_alternative<common::Indirection<Expr>>(value)
+          ? PluginKind::Integer // folded; lowering does not need the kind
+          : PluginKind::Entity};
+  return PluginArg{keyword ? keyword->ToString() : std::string{},
+      std::move(kind), std::move(value)};
+}
+constexpr auto canonicalPluginArg{applyFunction(MakeCanonicalPluginArg,
+    maybe(name / "="_tok), canonicalPluginValue)};
+
+// A directive defined by a plugin. Once its prefix is recognized, the
+// directive is the plugin's: errors are reported, not ignored as an
+// unrecognized directive.
+struct PluginDirectiveParser {
+  using resultType = CompilerDirective::Plugin;
+  constexpr PluginDirectiveParser() {}
+  std::optional<resultType> Parse(ParseState &state) const {
+    // Module files hold `!dir$ plugin prefix keyword(args)`, whether or not
+    // the plugin is loaded, so that a missing plugin can be reported.
+    const UserState *ustate{state.userState()};
+    if (ustate && ustate->inModuleFile()) {
+      static constexpr auto canonicalArgs{
+          defaulted(parenthesized(optionalList(canonicalPluginArg)))};
+      static constexpr auto marker{"PLUGIN"_tok};
+      if (!marker.Parse(state)) {
+        return std::nullopt;
+      }
+      std::optional<Name> prefix{name.Parse(state)};
+      std::optional<Name> keyword{prefix ? name.Parse(state) : std::nullopt};
+      if (!keyword) {
+        return std::nullopt;
+      }
+      std::optional<std::list<PluginArg>> args{canonicalArgs.Parse(state)};
+      if (!args) {
+        return std::nullopt;
+      }
+      return resultType{std::move(*prefix), keyword->ToString(),
+          CompilerDirective::Plugin::Subject::Entities, std::move(*args)};
+    }
+    std::optional<Name> prefix{PluginDirectivePrefix{}.Parse(state)};
+    if (!prefix) {
+      return std::nullopt;
+    }
+    const common::PluginDirectiveHandler *handler{
+        common::lookupPluginDirectives(prefix->ToString())};
+    if (!handler) {
+      return std::nullopt;
+    }
+    space.Parse(state);
+    const char *begin{state.GetLocation()};
+    const char *end{begin};
+    while (*end != '\n') {
+      ++end;
+    }
+    std::string_view text{begin, static_cast<std::size_t>(end - begin)};
+    // Trailing blanks are not the plugin's.
+    while (!text.empty() && text.back() == ' ') {
+      text.remove_suffix(1);
+    }
+    common::PluginDirectiveParse parse;
+    handler->parse(text, parse);
+    auto inText{[&](std::string_view part) {
+      return part.data() >= text.data() &&
+          part.data() + part.size() <= text.data() + text.size();
+    }};
+    bool ok{true};
+    for (const auto &[where, message] : parse.errors()) {
+      state.Say(inText(where) && !where.empty()
+              ? CharBlock{where.data(), where.size()}
+              : CharBlock{text.data(), text.size()},
+          "%s"_err_en_US, message);
+      ok = false;
+    }
+    std::list<PluginArg> args;
+    for (const common::PluginDirectiveValue &value : parse.values) {
+      if (!ok) {
+        break;
+      }
+      if (value.value.empty() || !inText(value.value)) {
+        state.Say(CharBlock{text.data(), text.size()},
+            "plugin '%s' returned a value that is not part of the directive"_err_en_US,
+            prefix->ToString());
+        ok = false;
+        break;
+      }
+      if (std::optional<PluginValue> v{ParseValue(state, value)}) {
+        args.emplace_back(
+            std::string{value.keyword}, ToKind(value.kind), std::move(*v));
+      } else {
+        ok = false;
+      }
+    }
+    if (ok && !IsName(parse.keyword)) {
+      state.Say(CharBlock{text.data(), text.size()},
+          "plugin '%s' returned an invalid directive keyword '%s'"_err_en_US,
+          prefix->ToString(), parse.keyword);
+      ok = false;
+    }
+    state.UncheckedAdvance(end - begin);
+    if (!ok) {
+      // Reported; semantics skips a directive without a keyword.
+      return resultType{std::move(*prefix), std::string{},
+          CompilerDirective::Plugin::Subject::Entities, std::list<PluginArg>{}};
+    }
+    return resultType{std::move(*prefix), std::move(parse.keyword),
+        parse.subject == common::PluginDirectiveSubject::NextLoop
+            ? CompilerDirective::Plugin::Subject::NextLoop
+            : CompilerDirective::Plugin::Subject::Entities,
+        std::move(args)};
+  }
+
+private:
+  static PluginKind ToKind(common::PluginDirectiveValueKind kind) {
+    switch (kind) {
+    case common::PluginDirectiveValueKind::Procedure:
+      return PluginKind::Procedure;
+    case common::PluginDirectiveValueKind::Variable:
+      return PluginKind::Variable;
+    case common::PluginDirectiveValueKind::Entity:
+      return PluginKind::Entity;
+    case common::PluginDirectiveValueKind::Integer:
+      return PluginKind::Integer;
+    case common::PluginDirectiveValueKind::Real:
+      return PluginKind::Real;
+    case common::PluginDirectiveValueKind::String:
+      return PluginKind::String;
+    }
+    return PluginKind::Entity;
+  }
+  static bool IsName(std::string_view s) {
+    if (s.empty() || !IsLegalIdentifierStart(s[0])) {
+      return false;
+    }
+    for (char c : s) {
+      if (!IsLegalInIdentifier(c)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  // Parse one value, a part of the directive's text, as its kind requests:
+  // a name or /COMMON block/ for an entity, a constant expression otherwise.
+  static std::optional<PluginValue> ParseValue(
+      ParseState &state, const common::PluginDirectiveValue &value) {
+    static constexpr auto entity{
+        construct<PluginValue>(construct<CompilerDirective::Plugin::CommonBlock>(
+            "/" >> name / "/")) ||
+        construct<PluginValue>(name)};
+    static constexpr auto constant{construct<PluginValue>(indirect(expr))};
+    ParseState at{state};
+    at.set_deferMessages(true);
+    at.UncheckedAdvance(value.value.data() - at.GetLocation());
+    const char *end{value.value.data() + value.value.size()};
+    std::optional<PluginValue> result;
+    bool isEntity{value.kind == common::PluginDirectiveValueKind::Procedure ||
+        value.kind == common::PluginDirectiveValueKind::Variable ||
+        value.kind == common::PluginDirectiveValueKind::Entity};
+    result = isEntity ? entity.Parse(at) : constant.Parse(at);
+    const char *p{at.GetLocation()};
+    while (p < end && *p == ' ') {
+      ++p;
+    }
+    if (!result || p != end) {
+      state.Say(CharBlock{value.value.data(), value.value.size()},
+          isEntity ? "expected a name or a COMMON block"_err_en_US
+                   : "expected a constant expression"_err_en_US);
+      return std::nullopt;
+    }
+    return result;
+  }
+};
+constexpr auto pluginDirective{PluginDirectiveParser{}};
 TYPE_PARSER(beginDirective >> some(letter) >> "$ "_tok >>
-    sourced((construct<CompilerDirective>(ignore_tkr) ||
+    sourced((construct<CompilerDirective>(pluginDirective) ||
+                construct<CompilerDirective>(ignore_tkr) ||
                 construct<CompilerDirective>(loopCount) ||
                 construct<CompilerDirective>(assumeAligned) ||
                 construct<CompilerDirective>(vectorAlways) ||

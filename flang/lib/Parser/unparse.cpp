@@ -1949,9 +1949,36 @@ public:
               Word("!DIR$ ");
               Word(x.source.ToString());
             },
+            [&](const CompilerDirective::Plugin &plugin) {
+              // The canonical form, which module files hold.
+              Word("!DIR$ ");
+              Walk(std::get<Name>(plugin.t));
+              Put(' ');
+              Word(std::get<std::string>(plugin.t));
+              if (const auto &args{std::get<std::list<CompilerDirective::Plugin::Arg>>(plugin.t)};
+                  !args.empty()) {
+                Walk("(", args, ", ", ")");
+              }
+            },
         },
         x.u);
     Put('\n');
+  }
+  void Unparse(const CompilerDirective::Plugin::Arg &x) {
+    if (const auto &keyword{std::get<std::string>(x.t)}; !keyword.empty()) {
+      Word(keyword);
+      Put('=');
+    }
+    common::visit(common::visitors{
+                      [&](const Name &n) { Walk(n); },
+                      [&](const CompilerDirective::Plugin::CommonBlock &c) {
+                        Put('/');
+                        Walk(c.v);
+                        Put('/');
+                      },
+                      [&](const common::Indirection<Expr> &e) { Walk(e); },
+                  },
+        std::get<2>(x.t));
   }
   void Unparse(const CompilerDirective::IgnoreTKR &x) {
     if (const auto &maybeList{

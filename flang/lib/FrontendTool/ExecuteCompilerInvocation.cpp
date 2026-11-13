@@ -19,6 +19,7 @@
 #include "flang/Frontend/FrontendActions.h"
 #include "flang/Frontend/FrontendPluginRegistry.h"
 #include "flang/Optimizer/Passes/Pipelines.h"
+#include "flang/Support/PluginDirectives.h"
 
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/MLIRContext.h"
@@ -190,6 +191,16 @@ bool executeCompilerInvocation(CompilerInstance *flang) {
       flang->getDiagnostics().Report(diagID)
           << path << toString(passPlugin.takeError());
     }
+  }
+
+  // Directive prefixes that the plugins could not register, after
+  // both kinds of plugins are loaded: a pass plugin may load a plugin that
+  // registers directives (they are all loaded before parsing).
+  for (const std::string &error :
+      Fortran::common::getPluginDirectiveRegistrationErrors()) {
+    unsigned diagID = flang->getDiagnostics().getCustomDiagID(
+        clang::DiagnosticsEngine::Error, "plugin: %0");
+    flang->getDiagnostics().Report(diagID) << error;
   }
 
   // Honor -mllvm. This should happen AFTER plugins have been loaded!

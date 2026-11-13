@@ -53,6 +53,14 @@ public:
     return *this;
   }
 
+  // Whether the source is a module file, where directives defined by plugins
+  // are in canonical form (see flang/Support/PluginDirectives.h).
+  bool inModuleFile() const { return inModuleFile_; }
+  UserState &set_inModuleFile(bool yes) {
+    inModuleFile_ = yes;
+    return *this;
+  }
+
   bool instrumentedParse() const { return instrumentedParse_; }
   UserState &set_instrumentedParse(bool yes) {
     instrumentedParse_ = yes;
@@ -102,6 +110,7 @@ private:
 
   ParsingLog *log_{nullptr};
   bool instrumentedParse_{false};
+  bool inModuleFile_{false};
 
   std::unordered_map<Label, int> doLabels_;
   int nonlabelDoConstructNestingDepth_{0};
