@@ -396,6 +396,82 @@ static void PutOpenMPRequirements(
   }
 }
 
+// Directives defined by plugins whose subject this module declares, so that a
+// scope using the module sees them too. Written in canonical form, always
+// naming the subject (which a directive in a subprogram may leave implicit).
+// A directive in a module procedure may name what is not visible in the
+// module (e.g. an internal procedure or a dummy argument); it is left out, as
+// it could not be read back.
+static void PutPluginDirectives(
+    llvm::raw_ostream &os, const Scope &scope, SemanticsContext &context) {
+  // Whether a name argument means the same in the module as in the
+  // directive.
+  auto isVisible{[&](const Symbol &symbol) {
+    const Symbol *found{scope.FindSymbol(symbol.name())};
+    return found && &found->GetUltimate() == &symbol.GetUltimate();
+  }};
+  for (const auto &[subject, directive, fromModFile] :
+      context.GetPluginDirectives()) {
+    if (&subject->owner() != &scope) {
+      continue;
+    }
+    const auto &[prefix, keyword, subjectKind, args]{
+        std::get<parser::CompilerDirective::Plugin>(directive->u).t};
+    std::string buf;
+    llvm::raw_string_ostream line{buf};
+    line << "!dir$ plugin " << prefix.ToString() << ' ' << keyword << '(';
+    if (subject->has<CommonBlockDetails>()) {
+      line << '/' << subject->name().ToString() << '/';
+    } else {
+      line << subject->name().ToString();
+    }
+    const parser::Name *hidden{nullptr};
+    std::optional<parser::CharBlock> unfolded;
+    for (const parser::CompilerDirective::Plugin::Arg &arg : args) {
+      const std::string &argKeyword{std::get<std::string>(arg.t)};
+      if (argKeyword.empty()) {
+        continue; // a subject; one line for each
+      }
+      line << ", " << argKeyword << '=';
+      common::visit(
+          common::visitors{
+              [&](const parser::Name &n) {
+                if (n.symbol && !isVisible(*n.symbol)) {
+                  hidden = &n;
+                }
+                line << (n.symbol ? n.symbol->name().ToString() : n.ToString());
+              },
+              [&](const parser::CompilerDirective::Plugin::CommonBlock &c) {
+                if (!scope.FindCommonBlockInVisibleScopes(c.v.source)) {
+                  hidden = &c.v;
+                }
+                line << '/' << c.v.ToString() << '/';
+              },
+              [&](const common::Indirection<parser::Expr> &e) {
+                // Folded, so that it names nothing.
+                if (const auto *expr{GetExpr(context, e.value())}) {
+                  expr->AsFortran(line);
+                } else {
+                  unfolded = e.value().source;
+                }
+              },
+          },
+          std::get<2>(arg.t));
+    }
+    if (unfolded) {
+      continue; // an error was reported
+    }
+    if (hidden) {
+      context.Warn(common::UsageWarning::IgnoredDirective, hidden->source,
+          "This '%s %s' directive is not written to the module file of '%s', where '%s' is not visible; units that use the module do not see it"_warn_en_US,
+          prefix.ToString(), keyword, scope.GetName().value(),
+          hidden->source);
+      continue;
+    }
+    os << buf << ")\n";
+  }
+}
+
 static void PutOpenMPDeclarativeDirectives(llvm::raw_ostream &os,
     const SymbolVector &symbols, SemanticsContext &semaCtx) {
   llvm::omp::Version version{semaCtx.langOptions().getOpenMPVersion()};
@@ -471,6 +547,7 @@ void ModFileWriter::PutSymbols(
   }
   PutOpenMPRequirements(decls_, DEREF(scope.symbol()), context_);
   PutOpenMPDeclarativeDirectives(decls_, sorted, context_);
+  PutPluginDirectives(decls_, scope, context_);
 
   for (const auto &set : scope.equivalenceSets()) {
     if (!set.empty() &&

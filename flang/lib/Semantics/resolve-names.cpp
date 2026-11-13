@@ -41,6 +41,7 @@
 #include "flang/Semantics/tools.h"
 #include "flang/Semantics/type.h"
 #include "flang/Support/Fortran.h"
+#include "flang/Support/PluginDirectives.h"
 #include "flang/Support/default-kinds.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
@@ -2416,6 +2417,8 @@ public:
   void Post(const parser::AssignStmt &);
   void Post(const parser::AssignedGotoStmt &);
   void Post(const parser::CompilerDirective &);
+  void ResolvePluginDirective(const parser::CompilerDirective &,
+      const parser::CompilerDirective::Plugin &);
 
   bool Pre(const parser::SectionSubscript &);
 
@@ -4915,6 +4918,12 @@ Scope *ModuleVisitor::FindModule(const parser::Name &name,
   ModFileReader reader{context()};
   Scope *scope{
       reader.Read(name.source, isIntrinsic, ancestor, /*silent=*/false)};
+  for (const auto &[module, prefix] :
+      context().TakeUnloadedPluginDirectives()) {
+    context().Warn(common::UsageWarning::IgnoredDirective, name.source,
+        "The module file of '%s' has '%s' directives, which are ignored: no plugin loaded defines them"_warn_en_US,
+        module, prefix);
+  }
   if (scope) {
     if (DoesScopeContain(scope, currScope())) { // 14.2.2(1)
       std::optional<SourceName> submoduleName;
@@ -11457,9 +11466,285 @@ void ResolveNamesVisitor::Post(const parser::CompilerDirective &x) {
           "INLINEALWAYS name '%s' does not match the subprogram name '%s'"_warn_en_US,
           inlineAlways->v->ToString(), sym->name().ToString());
     }
-  } else if (context().ShouldWarn(common::UsageWarning::IgnoredDirective)) {
+  } else if (const auto *plugin{
+                 std::get_if<parser::CompilerDirective::Plugin>(&x.u)}) {
+    ResolvePluginDirective(x, *plugin);
+  } else if (context().ShouldWarn(common::UsageWarning::IgnoredDirective) &&
+      // A module file may hold the directives of a plugin that is not
+      // loaded here (see PutPluginDirectives); they are not the user's to fix.
+      !(currScope().symbol() && currScope().symbol()->IsFromModFile())) {
     Say(x.source, "Unrecognized compiler directive was ignored"_warn_en_US)
         .set_usageWarning(common::UsageWarning::IgnoredDirective);
+  }
+}
+
+// A directive of a plugin (flang/Support/PluginDirectives.h): resolve its
+// names, check them and its constants against the kinds the plugin asked for,
+// and record it with what it applies to. A directive from a module file was
+// checked in the unit that wrote it; its names are resolved again, as
+// entities.
+void ResolveNamesVisitor::ResolvePluginDirective(
+    const parser::CompilerDirective &x,
+    const parser::CompilerDirective::Plugin &plugin) {
+  using Kind = parser::CompilerDirective::Plugin::Kind;
+  using Subject = parser::CompilerDirective::Plugin::Subject;
+  const auto &[prefix, keyword, subjectKind, args]{plugin.t};
+  if (keyword.empty()) {
+    return; // the parser reported the plugin's errors
+  }
+  const Symbol *scopeSymbol{currScope().symbol()};
+  bool fromModFile{scopeSymbol && scopeSymbol->IsFromModFile()};
+  if (!common::lookupPluginDirectives(prefix.ToString())) {
+    // Only a module file has a directive whose plugin is not loaded. The USE
+    // that reads the module file says so (FindModule): a missing -load would
+    // otherwise go unnoticed.
+    const Scope &module{GetProgramUnitContaining(currScope())};
+    context().NoteUnloadedPluginDirectives(
+        module.GetName() ? module.GetName()->ToString() : std::string{},
+        prefix.ToString());
+    return;
+  }
+
+  auto isProcedure{[](const Symbol &symbol) {
+    // A procedure under CONTAINS that is named before it is defined.
+    return symbol.has<SubprogramNameDetails>() ||
+        IsProcedure(symbol.GetUltimate());
+  }};
+  // Check that a name is a procedure or a variable that lowering can refer
+  // to: a subprogram or an external procedure, not a dummy procedure, a
+  // procedure pointer, a statement function or an intrinsic; a variable, not
+  // e.g. a derived type or a namelist group. A generic interface is checked
+  // by the caller.
+  auto checkKind{[&](const parser::Name &name, const Symbol &symbol,
+                     Kind kind) {
+    const Symbol &ultimate{symbol.GetUltimate()};
+    if (!isProcedure(symbol)) {
+      if (kind == Kind::Procedure) {
+        Say(name, "'%s' is not a procedure"_err_en_US);
+        return false;
+      }
+      if (!ultimate.has<ObjectEntityDetails>() &&
+          !ultimate.has<EntityDetails>()) {
+        Say(name, "'%s' is not a variable"_err_en_US);
+        return false;
+      }
+      return true;
+    }
+    if (kind == Kind::Variable) {
+      Say(name, "'%s' is not a variable"_err_en_US);
+      return false;
+    }
+    if (ultimate.has<GenericDetails>()) {
+      return true;
+    }
+    if (IsDummy(ultimate) || IsProcedurePointer(ultimate) ||
+        ultimate.test(Symbol::Flag::StmtFunction) ||
+        ultimate.attrs().test(Attr::INTRINSIC)) {
+      Say(name, "'%s' must be a subprogram or an external procedure"_err_en_US);
+      return false;
+    }
+    return true;
+  }};
+  auto resolve{[&](const parser::Name &name, Kind kind) -> const Symbol * {
+    Symbol *symbol{FindSymbol(name)};
+    if (!symbol) {
+      Say(name, "'%s' is not declared"_err_en_US);
+      return nullptr;
+    }
+    // In a function without a RESULT clause, its name is its result
+    // variable; where a procedure may be meant, it is the function.
+    if (kind != Kind::Variable) {
+      const Symbol &ultimate{symbol->GetUltimate()};
+      if (IsFunctionResult(ultimate)) {
+        if (const Symbol *function{ultimate.owner().symbol()};
+            function && function->name() == ultimate.name()) {
+          symbol = const_cast<Symbol *>(function);
+        }
+      }
+    }
+    name.symbol = symbol;
+    if (!fromModFile && !checkKind(name, *symbol, kind)) {
+      return nullptr;
+    }
+    // A name of the host (e.g. a procedure's own name, in it) is host
+    // associated; the directive is on the host's symbol, which a module file
+    // declares.
+    const Symbol *result{symbol};
+    while (const auto *host{result->detailsIf<HostAssocDetails>()}) {
+      result = &host->symbol();
+    }
+    return result;
+  }};
+  auto resolveCommon{[&](const parser::Name &name) -> const Symbol * {
+    Symbol *symbol{currScope().FindCommonBlockInVisibleScopes(name.source)};
+    if (!symbol) {
+      Say(name, "COMMON block /%s/ is not declared"_err_en_US);
+      return nullptr;
+    }
+    name.symbol = symbol;
+    return symbol;
+  }};
+  // A constant of the requested kind.
+  auto checkConstant{[&](const parser::Expr &expr, Kind kind) {
+    MaybeExpr folded{EvaluateExpr(expr)};
+    if (!folded) {
+      return false; // reported
+    }
+    if (!evaluate::IsConstantExpr(*folded) || folded->Rank() != 0) {
+      Say(expr.source, "Must be a scalar constant expression"_err_en_US);
+      return false;
+    }
+    if (fromModFile) {
+      return true;
+    }
+    std::optional<common::TypeCategory> category{
+        folded->GetType() ? std::make_optional(folded->GetType()->category())
+                          : std::nullopt};
+    bool ok{false};
+    switch (kind) {
+    case Kind::Integer:
+      ok = category == common::TypeCategory::Integer;
+      break;
+    case Kind::Real:
+      ok = category == common::TypeCategory::Integer ||
+          category == common::TypeCategory::Real;
+      break;
+    case Kind::String:
+      ok = category == common::TypeCategory::Character;
+      break;
+    default:
+      break;
+    }
+    if (!ok) {
+      Say(expr.source,
+          kind == Kind::Integer      ? "Must be an integer constant"_err_en_US
+              : kind == Kind::Real   ? "Must be a real or integer constant"_err_en_US
+                                     : "Must be a character constant"_err_en_US);
+    }
+    return ok;
+  }};
+
+  bool ok{true};
+  std::vector<const Symbol *> subjects;
+  const parser::Name *firstSubjectName{nullptr};
+  for (const parser::CompilerDirective::Plugin::Arg &arg : args) {
+    const auto &[argKeyword, kind, value]{arg.t};
+    bool positional{argKeyword.empty()};
+    // A loop's variables are variables, whatever the plugin asked for.
+    Kind want{positional && subjectKind == Subject::NextLoop ? Kind::Variable
+                                                             : kind};
+    const Symbol *symbol{nullptr};
+    if (const auto *name{std::get_if<parser::Name>(&value)}) {
+      if (want == Kind::Integer || want == Kind::Real || want == Kind::String) {
+        Say(*name, "'%s' must be a constant"_err_en_US);
+        ok = false;
+        continue;
+      }
+      symbol = resolve(*name, want);
+      if (symbol && positional && subjectKind == Subject::NextLoop &&
+          !fromModFile) {
+        // In a specification part, a variable declared only by a type
+        // declaration statement is still an entity.
+        const Symbol &ultimate{symbol->GetUltimate()};
+        if (!IsVariableName(*symbol) &&
+            !(ultimate.has<EntityDetails>() && !isProcedure(ultimate) &&
+                !IsNamedConstant(ultimate))) {
+          Say(*name, "'%s' is not a variable"_err_en_US);
+          symbol = nullptr;
+        }
+      }
+      if (symbol && !positional && want == Kind::Procedure &&
+          symbol->GetUltimate().has<GenericDetails>()) {
+        Say(name->source,
+            "'%s' is a generic interface; argument '%s' must name a specific procedure"_err_en_US,
+            name->ToString(), argKeyword);
+        symbol = nullptr;
+      }
+      ok &= symbol != nullptr;
+      if (symbol && positional && !firstSubjectName) {
+        firstSubjectName = name;
+      }
+    } else if (const auto *common{std::get_if<
+                   parser::CompilerDirective::Plugin::CommonBlock>(&value)}) {
+      if (want == Kind::Procedure) {
+        Say(common->v, "/%s/ is not a procedure"_err_en_US);
+        ok = false;
+        continue;
+      }
+      symbol = resolveCommon(common->v);
+      ok &= symbol != nullptr;
+      if (symbol && positional && !firstSubjectName) {
+        firstSubjectName = &common->v;
+      }
+    } else {
+      const auto &expr{
+          std::get<common::Indirection<parser::Expr>>(value).value()};
+      if (want != Kind::Integer && want != Kind::Real && want != Kind::String &&
+          !fromModFile) {
+        Say(expr.source, "Must be a name or a COMMON block"_err_en_US);
+        ok = false;
+        continue;
+      }
+      ok &= checkConstant(expr, want);
+    }
+    if (symbol && positional && subjectKind == Subject::Entities) {
+      subjects.push_back(symbol);
+    }
+  }
+  if (!ok || subjectKind == Subject::NextLoop) {
+    // A loop directive is lowered where its loop is.
+    return;
+  }
+  if (subjects.empty()) {
+    if (scopeSymbol && scopeSymbol->has<SubprogramDetails>()) {
+      subjects.push_back(scopeSymbol);
+    } else {
+      Say(x.source,
+          "A '%s %s' directive must name what it applies to, or appear in a subprogram"_err_en_US,
+          prefix.ToString(), keyword);
+      return;
+    }
+  }
+  // A generic interface stands for all of its specific procedures, also
+  // private ones and those of other modules, which a directive elsewhere
+  // could not name. Not for a directive with procedure arguments, which
+  // each specific procedure would need its own of.
+  bool takesProcedures{false};
+  for (const parser::CompilerDirective::Plugin::Arg &arg : args) {
+    takesProcedures |= !std::get<std::string>(arg.t).empty() &&
+        std::get<Kind>(arg.t) == Kind::Procedure;
+  }
+  std::vector<const Symbol *> expanded;
+  for (const Symbol *subject : subjects) {
+    const auto *generic{subject->GetUltimate().detailsIf<GenericDetails>()};
+    if (!generic) {
+      expanded.push_back(subject);
+      continue;
+    }
+    if (takesProcedures) {
+      Say(firstSubjectName ? firstSubjectName->source : x.source,
+          "'%s' is a generic interface; a '%s %s' directive with procedure arguments must name one of its specific procedures"_err_en_US,
+          subject->name(), prefix.ToString(), keyword);
+      return;
+    }
+    std::size_t before{expanded.size()};
+    for (const Symbol &specific : generic->specificProcs()) {
+      expanded.push_back(&specific);
+    }
+    if (const Symbol *specific{generic->specific()}; specific &&
+        std::find(expanded.begin() + before, expanded.end(), specific) ==
+            expanded.end()) {
+      expanded.push_back(specific);
+    }
+    if (expanded.size() == before) {
+      Say(firstSubjectName ? firstSubjectName->source : x.source,
+          "Generic interface '%s' has no specific procedures"_err_en_US,
+          subject->name());
+      return;
+    }
+  }
+  for (const Symbol *s : expanded) {
+    context().AddPluginDirective(*s, x, fromModFile);
   }
 }
 

@@ -33,6 +33,7 @@ class IntrinsicTypeDefaultKinds;
 
 namespace Fortran::parser {
 struct AccObject;
+struct CompilerDirective;
 struct Name;
 struct Program;
 class AllCookedSources;
@@ -417,6 +418,38 @@ public:
 
   omp::SemanticOverrides &GetOmpSemanticOverrides();
 
+  // Directives defined by plugins (flang/Support/PluginDirectives.h), after
+  // name resolution, with the procedure or variable they apply to. The names
+  // in their arguments have their symbols set.
+  struct PluginDirective {
+    SymbolRef subject;
+    const parser::CompilerDirective *directive;
+    // Read from a module file, i.e. written in another translation unit.
+    bool fromModFile{false};
+  };
+  void AddPluginDirective(const Symbol &subject,
+      const parser::CompilerDirective &directive, bool fromModFile) {
+    pluginDirectives_.push_back(
+        PluginDirective{subject, &directive, fromModFile});
+  }
+  const std::vector<PluginDirective> &GetPluginDirectives() const {
+    return pluginDirectives_;
+  }
+
+  // A module file holds directives with a prefix that no loaded plugin
+  // defines. Each (module, prefix) is noted once, and taken once, to warn at
+  // the USE that read the module file.
+  void NoteUnloadedPluginDirectives(std::string module, std::string prefix) {
+    if (unloadedPluginDirectivesSeen_.insert({module, prefix}).second) {
+      unloadedPluginDirectives_.emplace_back(
+          std::move(module), std::move(prefix));
+    }
+  }
+  std::vector<std::pair<std::string, std::string>>
+  TakeUnloadedPluginDirectives() {
+    return std::move(unloadedPluginDirectives_);
+  }
+
 private:
   struct ScopeIndexComparator {
     bool operator()(parser::CharBlock, parser::CharBlock) const;
@@ -464,6 +497,9 @@ private:
   std::map<SymbolRef, const IndexVarInfo, SymbolAddressCompare>
       activeIndexVars_;
   UnorderedSymbolSet errorSymbols_;
+  std::vector<PluginDirective> pluginDirectives_;
+  std::set<std::pair<std::string, std::string>> unloadedPluginDirectivesSeen_;
+  std::vector<std::pair<std::string, std::string>> unloadedPluginDirectives_;
   std::set<std::string> tempNames_;
   const Scope *builtinsScope_{nullptr}; // module __Fortran_builtins
   Scope *ppcBuiltinTypesScope_{nullptr}; // module __Fortran_PPC_types
