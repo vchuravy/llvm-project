@@ -12,6 +12,7 @@
 
 #include "flang/Lower/Bridge.h"
 
+#include "flang/Evaluate/fold.h"
 #include "flang/Evaluate/tools.h"
 #include "flang/Lower/Allocatable.h"
 #include "flang/Lower/CUDA.h"
@@ -28,6 +29,7 @@
 #include "flang/Lower/OpenACC.h"
 #include "flang/Lower/OpenMP.h"
 #include "flang/Lower/PFTBuilder.h"
+#include "flang/Lower/PluginDirectives.h"
 #include "flang/Lower/Runtime.h"
 #include "flang/Lower/StatementContext.h"
 #include "flang/Lower/Support/LoopAnnotation.h"
@@ -687,7 +689,201 @@ public:
           *this, bridge.getSemanticsContext());
     });
 
+    createBuilderOutsideOfFuncOpAndDo([&]() { lowerPluginDirectives(); });
+
     finalizeOpenMPLowering(globalOmpRequiresSymbols);
+  }
+
+  /// What semantics lets a plugin directive refer to: a subprogram or an
+  /// external procedure, a variable, or a COMMON block. Nothing else has an
+  /// operation (or even a mangled name).
+  static bool
+  isPluginDirectiveReferable(const Fortran::semantics::Symbol &sym) {
+    if (Fortran::semantics::IsProcedure(sym))
+      return !sym.has<Fortran::semantics::GenericDetails>() &&
+             !Fortran::semantics::IsDummy(sym) &&
+             !Fortran::semantics::IsProcedurePointer(sym) &&
+             !Fortran::semantics::IsStmtFunction(sym) &&
+             !sym.attrs().test(Fortran::semantics::Attr::INTRINSIC);
+    return sym.has<Fortran::semantics::ObjectEntityDetails>() ||
+           sym.has<Fortran::semantics::CommonBlockDetails>();
+  }
+
+  /// The operation of a procedure or variable that a plugin directive names,
+  /// declared if need be (as a reference to it would): procedures, and
+  /// variables of modules, which may be another module's.
+  mlir::Operation *
+  getOrDeclarePluginDirectiveSymbol(const Fortran::semantics::Symbol &sym) {
+    if (!isPluginDirectiveReferable(sym))
+      return nullptr;
+    mlir::ModuleOp module{getModuleOp()};
+    if (mlir::Operation *op = module.lookupSymbol(mangleName(sym)))
+      return op;
+    if (Fortran::semantics::IsProcedure(sym)) {
+      mlir::func::FuncOp func = Fortran::lower::getOrDeclareFunction(
+          Fortran::evaluate::ProcedureDesignator{sym}, *this);
+      return func.getOperation();
+    }
+    // A COMMON block member is part of the block's global.
+    if (sym.has<Fortran::semantics::ObjectEntityDetails>() &&
+        sym.owner().IsModule() &&
+        !Fortran::semantics::FindCommonBlockContaining(sym))
+      return Fortran::lower::declareModuleVariable(*this, sym).getOperation();
+    return nullptr;
+  }
+
+  /// A constant argument of a plugin directive, folded by semantics, as an
+  /// integer, float or string attribute.
+  mlir::Attribute
+  genPluginDirectiveConstantAttr(const Fortran::parser::Expr &expr) {
+    const Fortran::lower::SomeExpr *value{Fortran::semantics::GetExpr(expr)};
+    if (!value)
+      return {};
+    if (std::optional<std::int64_t> i{Fortran::evaluate::ToInt64(*value)})
+      return builder->getI64IntegerAttr(*i);
+    if (const auto *real{std::get_if<
+            Fortran::evaluate::Expr<Fortran::evaluate::SomeReal>>(&value->u)})
+      return Fortran::common::visit(
+          [&](const auto &kindExpr) -> mlir::Attribute {
+            using T = typename std::decay_t<decltype(kindExpr)>::Result;
+            std::optional<Fortran::evaluate::Scalar<T>> x{
+                Fortran::evaluate::GetScalarConstantValue<T>(kindExpr)};
+            if (!x)
+              return {};
+            llvm::APFloat f{builder->getKindMap().getFloatSemantics(T::kind),
+                            x->DumpHexadecimal()};
+            return mlir::FloatAttr::get(builder->getRealType(T::kind), f);
+          },
+          real->u);
+    using DefaultChar = Fortran::evaluate::Type<
+        Fortran::common::TypeCategory::Character, 1>;
+    if (const auto *chars{std::get_if<
+            Fortran::evaluate::Expr<Fortran::evaluate::SomeCharacter>>(
+            &value->u)})
+      if (const auto *kind1{
+              std::get_if<Fortran::evaluate::Expr<DefaultChar>>(&chars->u)})
+        if (std::optional<std::string> str{
+                Fortran::evaluate::GetScalarConstantValue<DefaultChar>(
+                    *kind1)})
+          return builder->getStringAttr(*str);
+    return {};
+  }
+
+  /// The value of a name or COMMON block argument of a plugin directive: a
+  /// symbol reference to its func.func or fir.global (declared if need be),
+  /// or else the unique name of its declaration.
+  mlir::Attribute genPluginDirectiveSymbolAttr(
+      const Fortran::semantics::Symbol &sym) {
+    if (mlir::Operation *op = getOrDeclarePluginDirectiveSymbol(sym))
+      return mlir::FlatSymbolRefAttr::get(mlir::SymbolTable::getSymbolName(op));
+    return builder->getStringAttr(mangleName(sym));
+  }
+
+  mlir::Attribute genPluginDirectiveValueAttr(
+      const Fortran::parser::CompilerDirective::Plugin::Arg &arg) {
+    return Fortran::common::visit(
+        Fortran::common::visitors{
+            [&](const Fortran::parser::Name &n) -> mlir::Attribute {
+              if (!n.symbol)
+                return {};
+              return genPluginDirectiveSymbolAttr(n.symbol->GetUltimate());
+            },
+            [&](const Fortran::parser::CompilerDirective::Plugin::CommonBlock
+                    &c) -> mlir::Attribute {
+              if (!c.v.symbol)
+                return {};
+              std::string name{mangleName(*c.v.symbol)};
+              if (getModuleOp().lookupSymbol(name))
+                return mlir::FlatSymbolRefAttr::get(builder->getContext(),
+                                                    name);
+              return builder->getStringAttr(name);
+            },
+            [&](const Fortran::common::Indirection<Fortran::parser::Expr> &e)
+                -> mlir::Attribute {
+              return genPluginDirectiveConstantAttr(e.value());
+            },
+        },
+        std::get<2>(arg.t));
+  }
+
+  /// Lower a directive defined by a plugin onto \p op, the operation of what
+  /// it applies to, with the lowering its plugin registered. Its keyword
+  /// arguments become `args`; for a loop directive, its positional arguments
+  /// become `variables`.
+  void lowerPluginDirective(
+      mlir::Operation *op,
+      const Fortran::parser::CompilerDirective &directive) {
+    const auto &[prefix, keyword, subject, args]{
+        std::get<Fortran::parser::CompilerDirective::Plugin>(directive.u).t};
+    bool isLoop{subject ==
+                Fortran::parser::CompilerDirective::Plugin::Subject::NextLoop};
+    llvm::SmallVector<mlir::NamedAttribute> argAttrs;
+    llvm::SmallVector<mlir::Attribute> variables;
+    for (const Fortran::parser::CompilerDirective::Plugin::Arg &arg : args) {
+      const std::string &argKeyword{std::get<std::string>(arg.t)};
+      // A positional value of a directive other than a loop's is its
+      // subject, which is \p op.
+      if (argKeyword.empty() && !isLoop)
+        continue;
+      mlir::Attribute value{genPluginDirectiveValueAttr(arg)};
+      if (!value)
+        continue;
+      if (!argKeyword.empty())
+        argAttrs.push_back(builder->getNamedAttr(argKeyword, value));
+      else
+        variables.push_back(value);
+    }
+    std::string prefixName{prefix.ToString()};
+    Fortran::lower::lowerPluginDirective(
+        {op, prefixName, keyword, builder->getDictionaryAttr(argAttrs),
+         isLoop ? builder->getArrayAttr(variables) : mlir::ArrayAttr{}});
+  }
+
+  /// Lower the directives defined by plugins onto the operations of their
+  /// subjects in this module: a func.func for a procedure, a fir.global for a
+  /// variable.
+  void lowerPluginDirectives() {
+    mlir::ModuleOp module{getModuleOp()};
+    for (const auto &[subject, directive, fromModFile] :
+         bridge.getSemanticsContext().GetPluginDirectives()) {
+      const Fortran::semantics::Symbol &ultimate{subject->GetUltimate()};
+      // The unit with the directive keeps it even for a procedure or variable
+      // it does not use otherwise (e.g. an external procedure with an
+      // interface body); a unit that sees it through a module file only for
+      // those it uses.
+      mlir::Operation *target{nullptr};
+      if (!fromModFile)
+        target = getOrDeclarePluginDirectiveSymbol(ultimate);
+      else if (isPluginDirectiveReferable(ultimate))
+        target = module.lookupSymbol(mangleName(ultimate));
+      // Neither defined nor referenced here.
+      if (!target)
+        continue;
+      lowerPluginDirective(target, *directive);
+    }
+  }
+
+  static bool
+  isPluginLoopDirective(const Fortran::parser::CompilerDirective &dir) {
+    const auto *plugin{
+        std::get_if<Fortran::parser::CompilerDirective::Plugin>(&dir.u)};
+    return plugin &&
+           std::get<Fortran::parser::CompilerDirective::Plugin::Subject>(
+               plugin->t) == Fortran::parser::CompilerDirective::Plugin::
+                                 Subject::NextLoop;
+  }
+
+  /// Lower the plugin directives among the directives of a loop onto \p op,
+  /// which stands for the loop: its fir.do_loop or scf.while, or the branch
+  /// back to its header if it is unstructured.
+  void lowerPluginLoopDirectives(
+      mlir::Operation *op,
+      llvm::ArrayRef<const Fortran::parser::CompilerDirective *> dirs) {
+    if (!op)
+      return;
+    for (const Fortran::parser::CompilerDirective *dir : dirs)
+      if (isPluginLoopDirective(*dir))
+        lowerPluginDirective(op, *dir);
   }
 
   /// Declare a function.
@@ -1815,6 +2011,7 @@ private:
         mlir::scf::WhileOp::create(*builder, loc,
                                    /*resultTypes=*/mlir::TypeRange{},
                                    /*inits=*/mlir::ValueRange{});
+    lowerPluginLoopDirectives(scfWhile, doStmtEval.dirs);
 
     // Fill the "before" region: compute condition.
     mlir::Block *beforeBlock =
@@ -3006,6 +3203,19 @@ private:
     else
       genFIRIncrementLoopEnd(incrementLoopNestInfo);
 
+    // The plugin directives of the loop are lowered onto its op, or, for an unstructured
+    // loop, which has none, on the branch back to its header.
+    if (unstructuredContext) {
+      mlir::Block *latch{builder->getBlock()};
+      if (latch && !latch->empty())
+        if (auto backEdge{mlir::dyn_cast<mlir::cf::BranchOp>(latch->back())};
+            backEdge && backEdge.getDest() == headerBlock)
+          lowerPluginLoopDirectives(backEdge, doStmtEval.dirs);
+    } else if (!incrementLoopNestInfo.empty()) {
+      lowerPluginLoopDirectives(incrementLoopNestInfo.front().loopOp,
+                                 doStmtEval.dirs);
+    }
+
     // This call may generate a branch in some contexts.
     genFIR(endDoEval, unstructuredContext);
 
@@ -3795,6 +4005,10 @@ private:
             },
             [&](const Fortran::parser::CompilerDirective::Simd &) {
               attachDirectiveToLoop(dir, &eval);
+            },
+            [&](const Fortran::parser::CompilerDirective::Plugin &) {
+              if (isPluginLoopDirective(dir))
+                attachDirectiveToLoop(dir, &eval);
             },
             [&](const auto &) {}},
         dir.u);

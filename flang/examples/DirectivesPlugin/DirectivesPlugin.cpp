@@ -21,14 +21,19 @@
 // may also be spelled with the plugin's comment sentinel, e.g.
 // `!$EXAMPLE NOTE(TEXT="...")`, which other compilers see as a comment.
 //
-// Each one becomes a #fir.plugin_directive in the fir.plugin_directives
-// attribute of the operation of its subject: the func.func or fir.global of a
-// procedure or variable, or, for CHECKPOINT, the loop that follows it. A pass
-// of the plugin would act on them; this one defines no pass.
+// Flang lowers each one onto the operation of its subject: the func.func or
+// fir.global of a procedure or variable, or, for CHECKPOINT, the loop that
+// follows it. CHECKPOINT becomes an `example.checkpoint` attribute of the
+// plugin's choosing (registerPluginDirectiveLowering); the others get flang's
+// default, an entry in `example.directives`. A pass of the plugin would act
+// on them; this one defines no pass.
 //
 //===----------------------------------------------------------------------===//
 
+#include "flang/Lower/PluginDirectives.h"
 #include "flang/Support/PluginDirectives.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/Operation.h"
 
 using namespace Fortran::common;
 
@@ -100,8 +105,23 @@ void parseExampleDirective(std::string_view text, PluginDirectiveParse &result) 
   }
 }
 
+// CHECKPOINT: the arguments and the loop's variables in one dictionary,
+// `example.checkpoint`, on the loop.
+void lowerExampleDirective(const Fortran::lower::LoweredPluginDirective &d) {
+  if (d.keyword != "checkpoint") {
+    Fortran::lower::attachPluginDirectiveDefault(d);
+    return;
+  }
+  mlir::Builder builder{d.op->getContext()};
+  llvm::SmallVector<mlir::NamedAttribute> fields{d.args.begin(), d.args.end()};
+  fields.push_back(builder.getNamedAttr("variables", d.variables));
+  d.op->setAttr("example.checkpoint", builder.getDictionaryAttr(fields));
+}
+
 [[maybe_unused]] const bool registered{[] {
   registerPluginDirectives({"example", /*sentinel=*/true, parseExampleDirective});
+  Fortran::lower::registerPluginDirectiveLowering(
+      "example", lowerExampleDirective);
   return true;
 }()};
 

@@ -22,8 +22,8 @@
 //     each with the kind of value it must be.
 // Flang then resolves those names in the scope of the directive, checks them
 // against the requested kinds, folds the constants, writes the directive to
-// module files, and lowers it to a `#fir.plugin_directive` attribute on the
-// operation of what it applies to, where the plugin's own passes find it.
+// module files, and lowers it onto the operation of what it applies to, where
+// the plugin attaches what its own passes read (flang/Lower/PluginDirectives.h).
 //
 // Text the parse callback does not return is not looked at by flang, so a
 // plugin defines its own syntax. parseCallStyleDirective() implements the

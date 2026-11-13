@@ -29,6 +29,7 @@ add_flang_library(FortranLower
   OpenMP/OpenMP.cpp
   OpenMP/Utils.cpp
   PFTBuilder.cpp
+  PluginDirectives.cpp
   Runtime.cpp
   Support/LoopAnnotation.cpp
   Support/PrivateReductionUtils.cpp
