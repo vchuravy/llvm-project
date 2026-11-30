@@ -550,6 +550,11 @@ void NVPTXTTIImpl::getUnrollingPreferences(
   // beneficial.
   UP.Partial = UP.Runtime = true;
   UP.PartialThreshold = UP.Threshold / 4;
+
+  // Fully unrolling a loop nest makes the trip counts of its inner loops and
+  // the offsets of its memory accesses constant, which ptxas relies on to keep
+  // values in registers and to combine shared and local memory accesses.
+  UP.AnalyzeLoopNests = true;
 }
 
 void NVPTXTTIImpl::getPeelingPreferences(Loop *L, ScalarEvolution &SE,
