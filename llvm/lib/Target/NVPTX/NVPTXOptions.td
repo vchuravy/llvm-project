@@ -91,6 +91,8 @@ defm : BoolField<"nvptx-misched-bidirectional", "true",
   "NVPTX Specific: schedule bidirectionally when the MachineScheduler runs">;
 defm : ValueField<"nvptx-sched-reg-budget", "unsigned", "0",
   "NVPTX Specific: per-thread budget, in 32-bit registers, used as the register pressure limit by the MachineScheduler. 0 keeps the generic limits.">;
+defm : ValueField<"nvptx-sched-load-latency", "unsigned", "0",
+  "NVPTX Specific: latency the MachineScheduler assumes for loads. 0 keeps the generic default.">;
 
 // NVPTXSubtarget.cpp
 defm : BoolField<"nvptx-no-f16-math", "false",

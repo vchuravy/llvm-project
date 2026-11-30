@@ -236,7 +236,7 @@ void NVPTXSubtarget::overrideSchedPolicy(MachineSchedPolicy &Policy,
   // ptxas does the final scheduling; what matters at the PTX level is how many
   // values are live at once. On the DG adjoint, bidirectional scheduling cut
   // ptxas spills the most of any scheduler tried.
-  if (CLOpts.misched_bidirectional) {
+  if (CLOpts.enable_misched && CLOpts.misched_bidirectional) {
     Policy.OnlyTopDown = false;
     Policy.OnlyBottomUp = false;
   }

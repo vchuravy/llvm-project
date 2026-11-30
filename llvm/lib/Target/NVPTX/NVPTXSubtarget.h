@@ -80,6 +80,15 @@ public:
   void overrideSchedPolicy(MachineSchedPolicy &Policy,
                            const SchedRegion &Region) const override;
 
+  // NVPTX has no scheduling model, so every instruction has latency 1 and a
+  // load is no further from its uses than an add. Let the scheduler see a
+  // load latency, so it can trade register pressure against hiding it.
+  unsigned getLoadLatency() const override {
+    if (unsigned L = CLOpts.sched_load_latency)
+      return L;
+    return NVPTXGenSubtargetInfo::getLoadLatency();
+  }
+
   const TargetFrameLowering *getFrameLowering() const override {
     return &FrameLowering;
   }
