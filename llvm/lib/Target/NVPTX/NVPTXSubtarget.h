@@ -74,6 +74,12 @@ public:
 
   const NVPTXOptions &getCLOpts() const { return CLOpts; }
 
+  bool enableMachineScheduler() const override {
+    return CLOpts.enable_misched;
+  }
+  void overrideSchedPolicy(MachineSchedPolicy &Policy,
+                           const SchedRegion &Region) const override;
+
   const TargetFrameLowering *getFrameLowering() const override {
     return &FrameLowering;
   }

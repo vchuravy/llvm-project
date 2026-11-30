@@ -11,6 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "NVPTXSubtarget.h"
+#include "llvm/CodeGen/MachineScheduler.h"
 #include "NVPTXSelectionDAGInfo.h"
 #include "NVPTXTargetMachine.h"
 #include "llvm/IR/Function.h"
@@ -228,4 +229,15 @@ bool NVPTXSubtarget::hasNativeBF16Support(unsigned Opcode) const {
     return hasFeature(NVPTX::SM80);
   }
   return true;
+}
+
+void NVPTXSubtarget::overrideSchedPolicy(MachineSchedPolicy &Policy,
+                                         const SchedRegion &Region) const {
+  // ptxas does the final scheduling; what matters at the PTX level is how many
+  // values are live at once. On the DG adjoint, bidirectional scheduling cut
+  // ptxas spills the most of any scheduler tried.
+  if (CLOpts.misched_bidirectional) {
+    Policy.OnlyTopDown = false;
+    Policy.OnlyBottomUp = false;
+  }
 }

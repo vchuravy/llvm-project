@@ -43,6 +43,9 @@ public:
                            RegScavenger *RS = nullptr) const override;
 
   Register getFrameRegister(const MachineFunction &MF) const override;
+
+  unsigned getRegPressureSetLimit(const MachineFunction &MF,
+                                  unsigned Idx) const override;
   Register getFrameLocalRegister(const MachineFunction &MF) const;
 
   // Manage the DebugRegisterMap.  PTX virtual registers for DebugInfo are

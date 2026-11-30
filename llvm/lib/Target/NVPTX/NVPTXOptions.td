@@ -81,6 +81,17 @@ defm : OptionalBoolField<"nvptx-prec-sqrtf32",
 defm : BoolField<"nvptx-sched4reg", "false",
   "NVPTX Specific: schedule for register pressure">;
 
+// NVPTXSubtarget.cpp, NVPTXRegisterInfo.cpp
+// Experimental: run the generic MachineScheduler before register allocation,
+// with register pressure limits that reflect a per-thread register budget
+// instead of the five placeholder registers each NVPTX register class has.
+defm : BoolField<"nvptx-enable-misched", "false",
+  "NVPTX Specific: run the pre-RA MachineScheduler (experimental)">;
+defm : BoolField<"nvptx-misched-bidirectional", "true",
+  "NVPTX Specific: schedule bidirectionally when the MachineScheduler runs">;
+defm : ValueField<"nvptx-sched-reg-budget", "unsigned", "0",
+  "NVPTX Specific: per-thread budget, in 32-bit registers, used as the register pressure limit by the MachineScheduler. 0 keeps the generic limits.">;
+
 // NVPTXSubtarget.cpp
 defm : BoolField<"nvptx-no-f16-math", "false",
   "NVPTX Specific: Disable generation of f16 math ops.">;

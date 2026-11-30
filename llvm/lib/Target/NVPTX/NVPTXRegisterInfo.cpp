@@ -15,6 +15,7 @@
 #include "MCTargetDesc/NVPTXInstPrinter.h"
 #include "NVPTX.h"
 #include "NVPTXSubtarget.h"
+#include "NVVMProperties.h"
 #include "llvm/ADT/BitVector.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -135,4 +136,32 @@ int64_t NVPTXRegisterInfo::getDwarfRegNumForVirtReg(Register RegNum,
   if (const uint64_t Encoded = DebugRegisterMap.lookup(RegNum))
     return Encoded;
   return -1;
+}
+
+// Each NVPTX register class has five placeholder physical registers, so the
+// generic pressure limits are 5 and any scheduler that tracks pressure is
+// always over the limit. When a budget is given, use it instead: a budget of
+// N 32-bit registers allows N 32-bit (and 16-bit and predicate) values, N/2
+// 64-bit values and N/4 128-bit values. The classes are tracked in separate
+// pressure sets, so mixed pressure is not combined; this is a prototype.
+unsigned NVPTXRegisterInfo::getRegPressureSetLimit(const MachineFunction &MF,
+                                                   unsigned Idx) const {
+  const auto &ST = MF.getSubtarget<NVPTXSubtarget>();
+  unsigned Budget = ST.getCLOpts().sched_reg_budget;
+  if (std::optional<unsigned> MaxNReg = getMaxNReg(MF.getFunction()))
+    Budget = Budget ? std::min(Budget, *MaxNReg) : *MaxNReg;
+  if (!Budget)
+    return NVPTXGenRegisterInfo::getRegPressureSetLimit(MF, Idx);
+
+  auto InSets = [&](const TargetRegisterClass &RC) {
+    for (const int *PS = getRegClassPressureSets(&RC); *PS != -1; ++PS)
+      if (static_cast<unsigned>(*PS) == Idx)
+        return true;
+    return false;
+  };
+  if (InSets(NVPTX::B128RegClass))
+    return std::max(1u, Budget / 4);
+  if (InSets(NVPTX::B64RegClass))
+    return std::max(1u, Budget / 2);
+  return Budget;
 }
