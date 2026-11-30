@@ -13,17 +13,20 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
 #include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/IntrinsicsNVPTX.h"
 #include "llvm/IR/NVVMIntrinsicUtils.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/NVPTXAddrSpace.h"
 #include "llvm/Transforms/InstCombine/InstCombiner.h"
@@ -32,6 +35,16 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "NVPTXtti"
+
+static cl::opt<unsigned> UnrollThreshold(
+    "nvptx-unroll-threshold", cl::init(0), cl::Hidden,
+    cl::desc("Full-unroll threshold for NVPTX loops (0: keep the default for "
+             "the optimization level)"));
+
+static cl::opt<unsigned> UnrollThresholdSharedLocal(
+    "nvptx-unroll-threshold-shared-local", cl::init(300), cl::Hidden,
+    cl::desc("Full-unroll threshold for NVPTX loops whose shared- or "
+             "local-memory addresses vary with the loop"));
 
 // Whether the given intrinsic reads threadIdx.x/y/z.
 static bool readsThreadIndex(const IntrinsicInst *II) {
@@ -539,6 +552,32 @@ InstructionCost NVPTXTTIImpl::getArithmeticInstrCost(
   }
 }
 
+// Whether \p L (including its subloops) loads from or stores to shared or
+// local memory at an address that changes from one iteration of \p L to the
+// next.
+static bool hasLoopVaryingSharedOrLocalAccess(const Loop *L,
+                                              ScalarEvolution &SE) {
+  for (const BasicBlock *BB : L->blocks()) {
+    for (const Instruction &I : *BB) {
+      const Value *Ptr = getLoadStorePointerOperand(&I);
+      if (!Ptr)
+        continue;
+      unsigned AS = Ptr->getType()->getPointerAddressSpace();
+      if (AS != NVPTXAS::ADDRESS_SPACE_SHARED &&
+          AS != NVPTXAS::ADDRESS_SPACE_LOCAL &&
+          !(AS == NVPTXAS::ADDRESS_SPACE_GENERIC &&
+            isa<AllocaInst>(getUnderlyingObject(Ptr))))
+        continue;
+      if (L->isLoopInvariant(Ptr))
+        continue;
+      if (!SE.isSCEVable(Ptr->getType()) ||
+          !SE.isLoopInvariant(SE.getSCEV(const_cast<Value *>(Ptr)), L))
+        return true;
+    }
+  }
+  return false;
+}
+
 void NVPTXTTIImpl::getUnrollingPreferences(
     Loop *L, ScalarEvolution &SE, TTI::UnrollingPreferences &UP,
     OptimizationRemarkEmitter *ORE) const {
@@ -550,6 +589,25 @@ void NVPTXTTIImpl::getUnrollingPreferences(
   // beneficial.
   UP.Partial = UP.Runtime = true;
   UP.PartialThreshold = UP.Threshold / 4;
+
+  // The thresholds below only raise the full-unroll threshold. The partial
+  // threshold above stays tied to the default for the optimization level.
+  if (UnrollThreshold > UP.Threshold)
+    UP.Threshold = UnrollThreshold;
+
+  // Fully unrolling a loop whose shared- or local-memory addresses depend on
+  // the induction variables of the loop (or of its subloops) makes those
+  // addresses constant offsets from a common base. ptxas then combines the
+  // accesses into vector ld/st.shared, and SROA can promote local arrays to
+  // registers. ptxas does not do this unrolling itself, so allow larger
+  // loops than the default here.
+  if (UP.Threshold < UnrollThresholdSharedLocal &&
+      hasLoopVaryingSharedOrLocalAccess(L, SE)) {
+    LLVM_DEBUG(dbgs() << "NVPTX: unroll threshold " << UP.Threshold << " -> "
+                      << UnrollThresholdSharedLocal << " for " << *L
+                      << " due to shared/local memory access\n");
+    UP.Threshold = UnrollThresholdSharedLocal;
+  }
 }
 
 void NVPTXTTIImpl::getPeelingPreferences(Loop *L, ScalarEvolution &SE,
