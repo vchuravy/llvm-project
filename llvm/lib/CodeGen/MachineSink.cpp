@@ -109,6 +109,11 @@ static cl::opt<bool> SinkPDomGroupMove(
     cl::desc("With -machine-sink-pdom-group, move the feeders together with "
              "MI instead of letting them follow in later steps"),
     cl::init(false), cl::Hidden);
+static cl::opt<bool> SinkPDomGroupSiblings(
+    "machine-sink-pdom-group-siblings",
+    cl::desc("With -machine-sink-pdom-group, an input read by another "
+             "instruction that leaves the block too is not counted as extended"),
+    cl::init(true), cl::Hidden);
 static cl::opt<unsigned> SinkPDomGroupMaxSize(
     "machine-sink-pdom-group-max-size",
     cl::desc("Maximum number of instructions in a sink group; larger groups "
@@ -1364,10 +1369,30 @@ bool MachineSinking::isProfitableToSinkGroup(MachineInstr &MI,
       if (!Inputs.insert(R).second)
         continue;
       // Live into SuccToSinkTo anyway if a reader outside the group is there or
-      // below.
+      // below, or is in MBB and leaving it too (none of its results is read in
+      // MBB): sibling groups that share inputs, e.g. per-lane address
+      // computations from one index vector, each pay for the shared inputs once
+      // only if counted together.
+      auto LeavesMBB = [&](MachineInstr &U) {
+        if (U.getParent() != MBB || U.isPHI() || U.isTerminator() ||
+            U.mayStore() || U.hasUnmodeledSideEffects())
+          return false;
+        bool HasDef = false;
+        for (const MachineOperand &D : U.defs()) {
+          if (!D.getReg().isVirtual())
+            return false;
+          HasDef = true;
+          for (MachineInstr &UU : MRI->use_nodbg_instructions(D.getReg()))
+            if (UU.getParent() == MBB)
+              return false;
+        }
+        return HasDef;
+      };
       bool LiveAnyway = false;
       for (MachineInstr &U : MRI->use_nodbg_instructions(R))
-        if (!Group.count(&U) && DT->dominates(SuccToSinkTo, U.getParent())) {
+        if (!Group.count(&U) &&
+            (DT->dominates(SuccToSinkTo, U.getParent()) ||
+             (SinkPDomGroupSiblings && LeavesMBB(U)))) {
           LiveAnyway = true;
           break;
         }
