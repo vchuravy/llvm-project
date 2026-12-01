@@ -10661,6 +10661,63 @@ SolveQuadraticAddRecRange(const SCEVAddRecExpr *AddRec,
   return TruncIfPossible(MinOptional(SL.first, SU.first), BitWidth);
 }
 
+/// Maximum number of first or last iterations of an outer loop that
+/// getOuterAddRecUnsignedMaxAtLoopEntry tries to exclude.
+static cl::opt<unsigned> MaxOuterIterationsToExclude(
+    "scalar-evolution-max-outer-iterations-to-exclude", cl::Hidden,
+    cl::desc("Maximum number of first or last outer-loop iterations to "
+             "exclude through the guards of an inner loop when bounding an "
+             "outer-loop AddRec"),
+    cl::init(4));
+
+std::optional<APInt>
+ScalarEvolution::getOuterAddRecUnsignedMaxAtLoopEntry(const SCEVAddRecExpr *AR,
+                                                      const Loop *L) {
+  const Loop *Outer = AR->getLoop();
+  if (!AR->isAffine() || Outer == L || !Outer->contains(L))
+    return std::nullopt;
+  auto *Start = dyn_cast<SCEVConstant>(AR->getStart());
+  auto *Step = dyn_cast<SCEVConstant>(AR->getStepRecurrence(*this));
+  auto *OuterMax =
+      dyn_cast<SCEVConstant>(getConstantMaxBackedgeTakenCount(Outer));
+  if (!Start || !Step || !OuterMax)
+    return std::nullopt;
+
+  // Find the first and last iteration of Outer, K0 and K1, in which the
+  // guards on the entry of L do not rule out entering L. The canonical
+  // induction variable {0,+,1} of Outer counts its iterations.
+  Type *Ty = AR->getType();
+  unsigned BW = getTypeSizeInBits(Ty);
+  APInt K1 = OuterMax->getAPInt().zextOrTrunc(BW);
+  APInt K0 = APInt::getZero(BW);
+  if (K1.isAllOnes())
+    return std::nullopt;
+  const SCEV *Iter =
+      getAddRecExpr(getZero(Ty), getOne(Ty), Outer, SCEV::FlagNone);
+  auto IsExcluded = [&](const APInt &K) {
+    return isLoopEntryGuardedByCond(L, ICmpInst::ICMP_NE, Iter, getConstant(K));
+  };
+  for (unsigned I = 0;
+       I < MaxOuterIterationsToExclude && K0.ult(K1) && IsExcluded(K1); ++I)
+    --K1;
+  for (unsigned I = 0;
+       I < MaxOuterIterationsToExclude && K0.ult(K1) && IsExcluded(K0); ++I)
+    ++K0;
+  if (K0.isZero() && K1 == OuterMax->getAPInt().zextOrTrunc(BW))
+    return std::nullopt;
+
+  // AR is linear in the iteration, so if its values at K0 and K1 do not wrap
+  // (computed without overflow in a wider type), no value in between wraps
+  // either, and the larger one is the unsigned maximum.
+  unsigned WideBW = 2 * BW + 2;
+  APInt S = Start->getAPInt().sext(WideBW), T = Step->getAPInt().sext(WideBW);
+  APInt V0 = S + T * K0.zext(WideBW), V1 = S + T * K1.zext(WideBW);
+  APInt Limit = APInt::getOneBitSet(WideBW, BW);
+  if (V0.isNegative() || V1.isNegative() || V0.sge(Limit) || V1.sge(Limit))
+    return std::nullopt;
+  return APIntOps::umax(V0, V1).trunc(BW);
+}
+
 ScalarEvolution::ExitLimit ScalarEvolution::howFarToZero(const SCEV *V,
                                                          const Loop *L,
                                                          bool ControlsOnlyExit,
@@ -10768,6 +10825,14 @@ ScalarEvolution::ExitLimit ScalarEvolution::howFarToZero(const SCEV *V,
           getUnsignedRangeMax(DistancePlusOne));
       MaxBECount = APIntOps::umin(MaxBECount, Max - 1);
     }
+    // The distance may be an AddRec of an outer loop, e.g. for the inner loop
+    // of a triangular nest "for (j = 0; j < n; ++j) for (i = j + 1; i < n;
+    // ++i)". Its unsigned range then includes the iterations of the outer
+    // loop that the guard of this loop excludes (where the distance wraps).
+    if (auto *DistAR = dyn_cast<SCEVAddRecExpr>(Distance))
+      if (std::optional<APInt> Max =
+              getOuterAddRecUnsignedMaxAtLoopEntry(DistAR, L))
+        MaxBECount = APIntOps::umin(MaxBECount, *Max);
     return ExitLimit(Distance, getConstant(MaxBECount), Distance, false,
                      Predicates);
   }
