@@ -6,72 +6,73 @@
 ; RUN:   | FileCheck %s --check-prefix=GROUP
 ; RUN: %if ptxas %{ llc < %s -mtriple=nvptx64-nvidia-cuda -mcpu=sm_75 | %ptxas-verify -arch=sm_75 %}
 
-; Values computed in %entry and used only in %end. Sinking them into %body is
+; Values computed in %entry from loaded operands and used only in %end. Sinking them into %body is
 ; profitable: %body does not post-dominate %entry. Every later step is into a
 ; block that post-dominates the previous one and has no use of the values;
 ; MachineSink counts only uses in that block, so by default the values sink
 ; one block per iteration, past the slow paths, and their operands stay live
 ; across them. With -machine-sink-pdom-count-all-uses, the uses in %end count,
-; and the values stay in %body. With -machine-sink-pdom-group, a value sinks only
-; if it (with the instructions that only feed it) does not extend more live
-; ranges than it shortens; here each value has two operands that die at it, so
-; it stays in %body. (Reduced from a kernel with 47 inlined libdevice
-; sinf/cosf calls, whose range-reduction slow paths form such a chain: 240
-; registers after ptxas with the default, 67 with count-all-uses, 66 with group.)
+; and the values stay in %body. With -machine-sink-pdom-group, a value sinks
+; only if, together with the instructions that only feed it, it does not
+; extend more live ranges than it shortens. In @chain each value has two
+; operands that die at it, so it stays in %body. (Reduced from a kernel with
+; 47 inlined libdevice sinf/cosf calls, whose range-reduction slow paths form
+; such a chain: 240 registers after ptxas with the default, 67 with
+; count-all-uses, 66 with group.)
+; In @shared the four values read four operands, each also read by another of
+; the values that leaves %body as well; with -machine-sink-pdom-group the
+; shared operands are counted once, the moves are neutral and are taken.
 
 target triple = "nvptx64-nvidia-cuda"
 
-define void @chain(ptr %out, float %a, float %b, float %c, float %d, i1 %early, i1 %s0, i1 %s1, i1 %s2) {
+define void @chain(ptr %out, ptr %in, i1 %early, i1 %s0, i1 %s1, i1 %s2) {
 ; DEFAULT-LABEL: chain(
 ; DEFAULT:       {
 ; DEFAULT-NEXT:    .reg .pred %p<8>;
 ; DEFAULT-NEXT:    .reg .b16 %rs<9>;
-; DEFAULT-NEXT:    .reg .b32 %r<12>;
-; DEFAULT-NEXT:    .reg .b64 %rd<2>;
+; DEFAULT-NEXT:    .reg .b32 %r<8>;
+; DEFAULT-NEXT:    .reg .b64 %rd<3>;
 ; DEFAULT-EMPTY:
 ; DEFAULT-NEXT:  // %bb.0: // %entry
-; DEFAULT-NEXT:    ld.param.b8 %rs7, [chain_param_5];
+; DEFAULT-NEXT:    ld.param.b8 %rs7, [chain_param_2];
 ; DEFAULT-NEXT:    and.b16 %rs8, %rs7, 1;
 ; DEFAULT-NEXT:    setp.ne.b16 %p4, %rs8, 0;
 ; DEFAULT-NEXT:    @%p4 bra $L__BB0_8;
 ; DEFAULT-NEXT:  // %bb.1: // %body
-; DEFAULT-NEXT:    ld.param.b8 %rs1, [chain_param_8];
+; DEFAULT-NEXT:    ld.param.b8 %rs1, [chain_param_5];
 ; DEFAULT-NEXT:    and.b16 %rs2, %rs1, 1;
-; DEFAULT-NEXT:    ld.param.b8 %rs3, [chain_param_7];
+; DEFAULT-NEXT:    ld.param.b8 %rs3, [chain_param_4];
 ; DEFAULT-NEXT:    and.b16 %rs4, %rs3, 1;
 ; DEFAULT-NEXT:    setp.ne.b16 %p2, %rs4, 0;
-; DEFAULT-NEXT:    ld.param.b8 %rs5, [chain_param_6];
+; DEFAULT-NEXT:    ld.param.b8 %rs5, [chain_param_3];
 ; DEFAULT-NEXT:    and.b16 %rs6, %rs5, 1;
 ; DEFAULT-NEXT:    setp.ne.b16 %p1, %rs6, 0;
 ; DEFAULT-NEXT:    ld.param.b64 %rd1, [chain_param_0];
+; DEFAULT-NEXT:    ld.param.b64 %rd2, [chain_param_1];
+; DEFAULT-NEXT:    ld.b32 %r3, [%rd2];
+; DEFAULT-NEXT:    ld.b32 %r4, [%rd2+4];
+; DEFAULT-NEXT:    ld.b32 %r5, [%rd2+8];
+; DEFAULT-NEXT:    ld.b32 %r6, [%rd2+12];
 ; DEFAULT-NEXT:    not.pred %p5, %p1;
 ; DEFAULT-NEXT:    @%p5 bra $L__BB0_3;
 ; DEFAULT-NEXT:  // %bb.2: // %slow0
 ; DEFAULT-NEXT:    st.volatile.b32 [%rd1], 0;
 ; DEFAULT-NEXT:  $L__BB0_3: // %join0
-; DEFAULT-NEXT:    ld.param.b32 %r5, [chain_param_1];
-; DEFAULT-NEXT:    ld.param.b32 %r6, [chain_param_2];
-; DEFAULT-NEXT:    ld.param.b32 %r7, [chain_param_3];
-; DEFAULT-NEXT:    ld.param.b32 %r8, [chain_param_4];
 ; DEFAULT-NEXT:    setp.ne.b16 %p3, %rs2, 0;
 ; DEFAULT-NEXT:    not.pred %p6, %p2;
 ; DEFAULT-NEXT:    @%p6 bra $L__BB0_5;
 ; DEFAULT-NEXT:  // %bb.4: // %slow1
 ; DEFAULT-NEXT:    st.volatile.b32 [%rd1], 1065353216;
 ; DEFAULT-NEXT:  $L__BB0_5: // %join1
-; DEFAULT-NEXT:    mul.rn.f32 %r1, %r5, %r6;
-; DEFAULT-NEXT:    mul.rn.f32 %r2, %r7, %r8;
-; DEFAULT-NEXT:    add.rn.f32 %r3, %r5, %r7;
-; DEFAULT-NEXT:    add.rn.f32 %r4, %r6, %r8;
+; DEFAULT-NEXT:    mul.rn.f32 %r1, %r3, %r4;
+; DEFAULT-NEXT:    mul.rn.f32 %r2, %r5, %r6;
 ; DEFAULT-NEXT:    not.pred %p7, %p3;
 ; DEFAULT-NEXT:    @%p7 bra $L__BB0_7;
 ; DEFAULT-NEXT:  // %bb.6: // %slow2
 ; DEFAULT-NEXT:    st.volatile.b32 [%rd1], 1073741824;
 ; DEFAULT-NEXT:  $L__BB0_7: // %end
-; DEFAULT-NEXT:    add.rn.f32 %r9, %r1, %r2;
-; DEFAULT-NEXT:    add.rn.f32 %r10, %r3, %r4;
-; DEFAULT-NEXT:    mul.rn.f32 %r11, %r9, %r10;
-; DEFAULT-NEXT:    st.b32 [%rd1], %r11;
+; DEFAULT-NEXT:    add.rn.f32 %r7, %r1, %r2;
+; DEFAULT-NEXT:    st.b32 [%rd1], %r7;
 ; DEFAULT-NEXT:  $L__BB0_8: // %exit
 ; DEFAULT-NEXT:    ret;
 ;
@@ -79,33 +80,32 @@ define void @chain(ptr %out, float %a, float %b, float %c, float %d, i1 %early, 
 ; ALLUSES:       {
 ; ALLUSES-NEXT:    .reg .pred %p<8>;
 ; ALLUSES-NEXT:    .reg .b16 %rs<9>;
-; ALLUSES-NEXT:    .reg .b32 %r<12>;
-; ALLUSES-NEXT:    .reg .b64 %rd<2>;
+; ALLUSES-NEXT:    .reg .b32 %r<8>;
+; ALLUSES-NEXT:    .reg .b64 %rd<3>;
 ; ALLUSES-EMPTY:
 ; ALLUSES-NEXT:  // %bb.0: // %entry
-; ALLUSES-NEXT:    ld.param.b8 %rs7, [chain_param_5];
+; ALLUSES-NEXT:    ld.param.b8 %rs7, [chain_param_2];
 ; ALLUSES-NEXT:    and.b16 %rs8, %rs7, 1;
 ; ALLUSES-NEXT:    setp.ne.b16 %p4, %rs8, 0;
 ; ALLUSES-NEXT:    @%p4 bra $L__BB0_8;
 ; ALLUSES-NEXT:  // %bb.1: // %body
-; ALLUSES-NEXT:    ld.param.b8 %rs1, [chain_param_8];
+; ALLUSES-NEXT:    ld.param.b8 %rs1, [chain_param_5];
 ; ALLUSES-NEXT:    and.b16 %rs2, %rs1, 1;
 ; ALLUSES-NEXT:    setp.ne.b16 %p3, %rs2, 0;
-; ALLUSES-NEXT:    ld.param.b8 %rs3, [chain_param_7];
+; ALLUSES-NEXT:    ld.param.b8 %rs3, [chain_param_4];
 ; ALLUSES-NEXT:    and.b16 %rs4, %rs3, 1;
 ; ALLUSES-NEXT:    setp.ne.b16 %p2, %rs4, 0;
-; ALLUSES-NEXT:    ld.param.b8 %rs5, [chain_param_6];
+; ALLUSES-NEXT:    ld.param.b8 %rs5, [chain_param_3];
 ; ALLUSES-NEXT:    and.b16 %rs6, %rs5, 1;
 ; ALLUSES-NEXT:    setp.ne.b16 %p1, %rs6, 0;
 ; ALLUSES-NEXT:    ld.param.b64 %rd1, [chain_param_0];
-; ALLUSES-NEXT:    ld.param.b32 %r5, [chain_param_1];
-; ALLUSES-NEXT:    ld.param.b32 %r6, [chain_param_2];
-; ALLUSES-NEXT:    mul.rn.f32 %r1, %r5, %r6;
-; ALLUSES-NEXT:    ld.param.b32 %r7, [chain_param_3];
-; ALLUSES-NEXT:    ld.param.b32 %r8, [chain_param_4];
-; ALLUSES-NEXT:    mul.rn.f32 %r2, %r7, %r8;
-; ALLUSES-NEXT:    add.rn.f32 %r3, %r5, %r7;
-; ALLUSES-NEXT:    add.rn.f32 %r4, %r6, %r8;
+; ALLUSES-NEXT:    ld.param.b64 %rd2, [chain_param_1];
+; ALLUSES-NEXT:    ld.b32 %r3, [%rd2];
+; ALLUSES-NEXT:    ld.b32 %r4, [%rd2+4];
+; ALLUSES-NEXT:    ld.b32 %r5, [%rd2+8];
+; ALLUSES-NEXT:    ld.b32 %r6, [%rd2+12];
+; ALLUSES-NEXT:    mul.rn.f32 %r1, %r3, %r4;
+; ALLUSES-NEXT:    mul.rn.f32 %r2, %r5, %r6;
 ; ALLUSES-NEXT:    not.pred %p5, %p1;
 ; ALLUSES-NEXT:    @%p5 bra $L__BB0_3;
 ; ALLUSES-NEXT:  // %bb.2: // %slow0
@@ -121,10 +121,8 @@ define void @chain(ptr %out, float %a, float %b, float %c, float %d, i1 %early, 
 ; ALLUSES-NEXT:  // %bb.6: // %slow2
 ; ALLUSES-NEXT:    st.volatile.b32 [%rd1], 1073741824;
 ; ALLUSES-NEXT:  $L__BB0_7: // %end
-; ALLUSES-NEXT:    add.rn.f32 %r9, %r1, %r2;
-; ALLUSES-NEXT:    add.rn.f32 %r10, %r3, %r4;
-; ALLUSES-NEXT:    mul.rn.f32 %r11, %r9, %r10;
-; ALLUSES-NEXT:    st.b32 [%rd1], %r11;
+; ALLUSES-NEXT:    add.rn.f32 %r7, %r1, %r2;
+; ALLUSES-NEXT:    st.b32 [%rd1], %r7;
 ; ALLUSES-NEXT:  $L__BB0_8: // %exit
 ; ALLUSES-NEXT:    ret;
 ;
@@ -132,32 +130,31 @@ define void @chain(ptr %out, float %a, float %b, float %c, float %d, i1 %early, 
 ; GROUP:       {
 ; GROUP-NEXT:    .reg .pred %p<8>;
 ; GROUP-NEXT:    .reg .b16 %rs<9>;
-; GROUP-NEXT:    .reg .b32 %r<12>;
-; GROUP-NEXT:    .reg .b64 %rd<2>;
+; GROUP-NEXT:    .reg .b32 %r<8>;
+; GROUP-NEXT:    .reg .b64 %rd<3>;
 ; GROUP-EMPTY:
 ; GROUP-NEXT:  // %bb.0: // %entry
-; GROUP-NEXT:    ld.param.b8 %rs7, [chain_param_5];
+; GROUP-NEXT:    ld.param.b8 %rs7, [chain_param_2];
 ; GROUP-NEXT:    and.b16 %rs8, %rs7, 1;
 ; GROUP-NEXT:    setp.ne.b16 %p4, %rs8, 0;
 ; GROUP-NEXT:    @%p4 bra $L__BB0_8;
 ; GROUP-NEXT:  // %bb.1: // %body
-; GROUP-NEXT:    ld.param.b8 %rs1, [chain_param_8];
+; GROUP-NEXT:    ld.param.b8 %rs1, [chain_param_5];
 ; GROUP-NEXT:    and.b16 %rs2, %rs1, 1;
-; GROUP-NEXT:    ld.param.b8 %rs3, [chain_param_7];
+; GROUP-NEXT:    ld.param.b8 %rs3, [chain_param_4];
 ; GROUP-NEXT:    and.b16 %rs4, %rs3, 1;
 ; GROUP-NEXT:    setp.ne.b16 %p2, %rs4, 0;
-; GROUP-NEXT:    ld.param.b8 %rs5, [chain_param_6];
+; GROUP-NEXT:    ld.param.b8 %rs5, [chain_param_3];
 ; GROUP-NEXT:    and.b16 %rs6, %rs5, 1;
 ; GROUP-NEXT:    setp.ne.b16 %p1, %rs6, 0;
 ; GROUP-NEXT:    ld.param.b64 %rd1, [chain_param_0];
-; GROUP-NEXT:    ld.param.b32 %r5, [chain_param_1];
-; GROUP-NEXT:    ld.param.b32 %r6, [chain_param_2];
-; GROUP-NEXT:    mul.rn.f32 %r1, %r5, %r6;
-; GROUP-NEXT:    ld.param.b32 %r7, [chain_param_3];
-; GROUP-NEXT:    ld.param.b32 %r8, [chain_param_4];
-; GROUP-NEXT:    mul.rn.f32 %r2, %r7, %r8;
-; GROUP-NEXT:    add.rn.f32 %r3, %r5, %r7;
-; GROUP-NEXT:    add.rn.f32 %r4, %r6, %r8;
+; GROUP-NEXT:    ld.param.b64 %rd2, [chain_param_1];
+; GROUP-NEXT:    ld.b32 %r3, [%rd2];
+; GROUP-NEXT:    ld.b32 %r4, [%rd2+4];
+; GROUP-NEXT:    ld.b32 %r5, [%rd2+8];
+; GROUP-NEXT:    ld.b32 %r6, [%rd2+12];
+; GROUP-NEXT:    mul.rn.f32 %r1, %r3, %r4;
+; GROUP-NEXT:    mul.rn.f32 %r2, %r5, %r6;
 ; GROUP-NEXT:    not.pred %p5, %p1;
 ; GROUP-NEXT:    @%p5 bra $L__BB0_3;
 ; GROUP-NEXT:  // %bb.2: // %slow0
@@ -174,13 +171,222 @@ define void @chain(ptr %out, float %a, float %b, float %c, float %d, i1 %early, 
 ; GROUP-NEXT:  // %bb.6: // %slow2
 ; GROUP-NEXT:    st.volatile.b32 [%rd1], 1073741824;
 ; GROUP-NEXT:  $L__BB0_7: // %end
+; GROUP-NEXT:    add.rn.f32 %r7, %r1, %r2;
+; GROUP-NEXT:    st.b32 [%rd1], %r7;
+; GROUP-NEXT:  $L__BB0_8: // %exit
+; GROUP-NEXT:    ret;
+entry:
+  %a = load float, ptr %in
+  %pb = getelementptr float, ptr %in, i64 1
+  %b = load float, ptr %pb
+  %pc = getelementptr float, ptr %in, i64 2
+  %c = load float, ptr %pc
+  %pd = getelementptr float, ptr %in, i64 3
+  %d = load float, ptr %pd
+  %v0 = fmul float %a, %b
+  %v1 = fmul float %c, %d
+  br i1 %early, label %exit, label %body
+
+body:
+  br i1 %s0, label %slow0, label %join0
+
+slow0:
+  store volatile float 0.0, ptr %out
+  br label %join0
+
+join0:
+  br i1 %s1, label %slow1, label %join1
+
+slow1:
+  store volatile float 1.0, ptr %out
+  br label %join1
+
+join1:
+  br i1 %s2, label %slow2, label %end
+
+slow2:
+  store volatile float 2.0, ptr %out
+  br label %end
+
+end:
+  %r = fadd float %v0, %v1
+  store float %r, ptr %out
+  br label %exit
+
+exit:
+  ret void
+}
+
+define void @shared(ptr %out, ptr %in, i1 %early, i1 %s0, i1 %s1, i1 %s2) {
+; DEFAULT-LABEL: shared(
+; DEFAULT:       {
+; DEFAULT-NEXT:    .reg .pred %p<8>;
+; DEFAULT-NEXT:    .reg .b16 %rs<9>;
+; DEFAULT-NEXT:    .reg .b32 %r<12>;
+; DEFAULT-NEXT:    .reg .b64 %rd<3>;
+; DEFAULT-EMPTY:
+; DEFAULT-NEXT:  // %bb.0: // %entry
+; DEFAULT-NEXT:    ld.param.b8 %rs7, [shared_param_2];
+; DEFAULT-NEXT:    and.b16 %rs8, %rs7, 1;
+; DEFAULT-NEXT:    setp.ne.b16 %p4, %rs8, 0;
+; DEFAULT-NEXT:    @%p4 bra $L__BB1_8;
+; DEFAULT-NEXT:  // %bb.1: // %body
+; DEFAULT-NEXT:    ld.param.b8 %rs1, [shared_param_5];
+; DEFAULT-NEXT:    and.b16 %rs2, %rs1, 1;
+; DEFAULT-NEXT:    ld.param.b8 %rs3, [shared_param_4];
+; DEFAULT-NEXT:    and.b16 %rs4, %rs3, 1;
+; DEFAULT-NEXT:    setp.ne.b16 %p2, %rs4, 0;
+; DEFAULT-NEXT:    ld.param.b8 %rs5, [shared_param_3];
+; DEFAULT-NEXT:    and.b16 %rs6, %rs5, 1;
+; DEFAULT-NEXT:    setp.ne.b16 %p1, %rs6, 0;
+; DEFAULT-NEXT:    ld.param.b64 %rd1, [shared_param_0];
+; DEFAULT-NEXT:    ld.param.b64 %rd2, [shared_param_1];
+; DEFAULT-NEXT:    ld.b32 %r5, [%rd2];
+; DEFAULT-NEXT:    ld.b32 %r6, [%rd2+4];
+; DEFAULT-NEXT:    ld.b32 %r7, [%rd2+8];
+; DEFAULT-NEXT:    ld.b32 %r8, [%rd2+12];
+; DEFAULT-NEXT:    not.pred %p5, %p1;
+; DEFAULT-NEXT:    @%p5 bra $L__BB1_3;
+; DEFAULT-NEXT:  // %bb.2: // %slow0
+; DEFAULT-NEXT:    st.volatile.b32 [%rd1], 0;
+; DEFAULT-NEXT:  $L__BB1_3: // %join0
+; DEFAULT-NEXT:    setp.ne.b16 %p3, %rs2, 0;
+; DEFAULT-NEXT:    not.pred %p6, %p2;
+; DEFAULT-NEXT:    @%p6 bra $L__BB1_5;
+; DEFAULT-NEXT:  // %bb.4: // %slow1
+; DEFAULT-NEXT:    st.volatile.b32 [%rd1], 1065353216;
+; DEFAULT-NEXT:  $L__BB1_5: // %join1
+; DEFAULT-NEXT:    mul.rn.f32 %r1, %r5, %r6;
+; DEFAULT-NEXT:    mul.rn.f32 %r2, %r7, %r8;
+; DEFAULT-NEXT:    add.rn.f32 %r3, %r5, %r7;
+; DEFAULT-NEXT:    add.rn.f32 %r4, %r6, %r8;
+; DEFAULT-NEXT:    not.pred %p7, %p3;
+; DEFAULT-NEXT:    @%p7 bra $L__BB1_7;
+; DEFAULT-NEXT:  // %bb.6: // %slow2
+; DEFAULT-NEXT:    st.volatile.b32 [%rd1], 1073741824;
+; DEFAULT-NEXT:  $L__BB1_7: // %end
+; DEFAULT-NEXT:    add.rn.f32 %r9, %r1, %r2;
+; DEFAULT-NEXT:    add.rn.f32 %r10, %r3, %r4;
+; DEFAULT-NEXT:    mul.rn.f32 %r11, %r9, %r10;
+; DEFAULT-NEXT:    st.b32 [%rd1], %r11;
+; DEFAULT-NEXT:  $L__BB1_8: // %exit
+; DEFAULT-NEXT:    ret;
+;
+; ALLUSES-LABEL: shared(
+; ALLUSES:       {
+; ALLUSES-NEXT:    .reg .pred %p<8>;
+; ALLUSES-NEXT:    .reg .b16 %rs<9>;
+; ALLUSES-NEXT:    .reg .b32 %r<12>;
+; ALLUSES-NEXT:    .reg .b64 %rd<3>;
+; ALLUSES-EMPTY:
+; ALLUSES-NEXT:  // %bb.0: // %entry
+; ALLUSES-NEXT:    ld.param.b8 %rs7, [shared_param_2];
+; ALLUSES-NEXT:    and.b16 %rs8, %rs7, 1;
+; ALLUSES-NEXT:    setp.ne.b16 %p4, %rs8, 0;
+; ALLUSES-NEXT:    @%p4 bra $L__BB1_8;
+; ALLUSES-NEXT:  // %bb.1: // %body
+; ALLUSES-NEXT:    ld.param.b8 %rs1, [shared_param_5];
+; ALLUSES-NEXT:    and.b16 %rs2, %rs1, 1;
+; ALLUSES-NEXT:    setp.ne.b16 %p3, %rs2, 0;
+; ALLUSES-NEXT:    ld.param.b8 %rs3, [shared_param_4];
+; ALLUSES-NEXT:    and.b16 %rs4, %rs3, 1;
+; ALLUSES-NEXT:    setp.ne.b16 %p2, %rs4, 0;
+; ALLUSES-NEXT:    ld.param.b8 %rs5, [shared_param_3];
+; ALLUSES-NEXT:    and.b16 %rs6, %rs5, 1;
+; ALLUSES-NEXT:    setp.ne.b16 %p1, %rs6, 0;
+; ALLUSES-NEXT:    ld.param.b64 %rd1, [shared_param_0];
+; ALLUSES-NEXT:    ld.param.b64 %rd2, [shared_param_1];
+; ALLUSES-NEXT:    ld.b32 %r5, [%rd2];
+; ALLUSES-NEXT:    ld.b32 %r6, [%rd2+4];
+; ALLUSES-NEXT:    ld.b32 %r7, [%rd2+8];
+; ALLUSES-NEXT:    ld.b32 %r8, [%rd2+12];
+; ALLUSES-NEXT:    mul.rn.f32 %r1, %r5, %r6;
+; ALLUSES-NEXT:    mul.rn.f32 %r2, %r7, %r8;
+; ALLUSES-NEXT:    add.rn.f32 %r3, %r5, %r7;
+; ALLUSES-NEXT:    add.rn.f32 %r4, %r6, %r8;
+; ALLUSES-NEXT:    not.pred %p5, %p1;
+; ALLUSES-NEXT:    @%p5 bra $L__BB1_3;
+; ALLUSES-NEXT:  // %bb.2: // %slow0
+; ALLUSES-NEXT:    st.volatile.b32 [%rd1], 0;
+; ALLUSES-NEXT:  $L__BB1_3: // %join0
+; ALLUSES-NEXT:    not.pred %p6, %p2;
+; ALLUSES-NEXT:    @%p6 bra $L__BB1_5;
+; ALLUSES-NEXT:  // %bb.4: // %slow1
+; ALLUSES-NEXT:    st.volatile.b32 [%rd1], 1065353216;
+; ALLUSES-NEXT:  $L__BB1_5: // %join1
+; ALLUSES-NEXT:    not.pred %p7, %p3;
+; ALLUSES-NEXT:    @%p7 bra $L__BB1_7;
+; ALLUSES-NEXT:  // %bb.6: // %slow2
+; ALLUSES-NEXT:    st.volatile.b32 [%rd1], 1073741824;
+; ALLUSES-NEXT:  $L__BB1_7: // %end
+; ALLUSES-NEXT:    add.rn.f32 %r9, %r1, %r2;
+; ALLUSES-NEXT:    add.rn.f32 %r10, %r3, %r4;
+; ALLUSES-NEXT:    mul.rn.f32 %r11, %r9, %r10;
+; ALLUSES-NEXT:    st.b32 [%rd1], %r11;
+; ALLUSES-NEXT:  $L__BB1_8: // %exit
+; ALLUSES-NEXT:    ret;
+;
+; GROUP-LABEL: shared(
+; GROUP:       {
+; GROUP-NEXT:    .reg .pred %p<8>;
+; GROUP-NEXT:    .reg .b16 %rs<9>;
+; GROUP-NEXT:    .reg .b32 %r<12>;
+; GROUP-NEXT:    .reg .b64 %rd<3>;
+; GROUP-EMPTY:
+; GROUP-NEXT:  // %bb.0: // %entry
+; GROUP-NEXT:    ld.param.b8 %rs7, [shared_param_2];
+; GROUP-NEXT:    and.b16 %rs8, %rs7, 1;
+; GROUP-NEXT:    setp.ne.b16 %p4, %rs8, 0;
+; GROUP-NEXT:    @%p4 bra $L__BB1_8;
+; GROUP-NEXT:  // %bb.1: // %body
+; GROUP-NEXT:    ld.param.b8 %rs1, [shared_param_5];
+; GROUP-NEXT:    and.b16 %rs2, %rs1, 1;
+; GROUP-NEXT:    ld.param.b8 %rs3, [shared_param_4];
+; GROUP-NEXT:    and.b16 %rs4, %rs3, 1;
+; GROUP-NEXT:    setp.ne.b16 %p2, %rs4, 0;
+; GROUP-NEXT:    ld.param.b8 %rs5, [shared_param_3];
+; GROUP-NEXT:    and.b16 %rs6, %rs5, 1;
+; GROUP-NEXT:    setp.ne.b16 %p1, %rs6, 0;
+; GROUP-NEXT:    ld.param.b64 %rd1, [shared_param_0];
+; GROUP-NEXT:    ld.param.b64 %rd2, [shared_param_1];
+; GROUP-NEXT:    ld.b32 %r5, [%rd2];
+; GROUP-NEXT:    ld.b32 %r6, [%rd2+4];
+; GROUP-NEXT:    ld.b32 %r7, [%rd2+8];
+; GROUP-NEXT:    ld.b32 %r8, [%rd2+12];
+; GROUP-NEXT:    not.pred %p5, %p1;
+; GROUP-NEXT:    @%p5 bra $L__BB1_3;
+; GROUP-NEXT:  // %bb.2: // %slow0
+; GROUP-NEXT:    st.volatile.b32 [%rd1], 0;
+; GROUP-NEXT:  $L__BB1_3: // %join0
+; GROUP-NEXT:    setp.ne.b16 %p3, %rs2, 0;
+; GROUP-NEXT:    not.pred %p6, %p2;
+; GROUP-NEXT:    @%p6 bra $L__BB1_5;
+; GROUP-NEXT:  // %bb.4: // %slow1
+; GROUP-NEXT:    st.volatile.b32 [%rd1], 1065353216;
+; GROUP-NEXT:  $L__BB1_5: // %join1
+; GROUP-NEXT:    mul.rn.f32 %r1, %r5, %r6;
+; GROUP-NEXT:    mul.rn.f32 %r2, %r7, %r8;
+; GROUP-NEXT:    add.rn.f32 %r3, %r5, %r7;
+; GROUP-NEXT:    add.rn.f32 %r4, %r6, %r8;
+; GROUP-NEXT:    not.pred %p7, %p3;
+; GROUP-NEXT:    @%p7 bra $L__BB1_7;
+; GROUP-NEXT:  // %bb.6: // %slow2
+; GROUP-NEXT:    st.volatile.b32 [%rd1], 1073741824;
+; GROUP-NEXT:  $L__BB1_7: // %end
 ; GROUP-NEXT:    add.rn.f32 %r9, %r1, %r2;
 ; GROUP-NEXT:    add.rn.f32 %r10, %r3, %r4;
 ; GROUP-NEXT:    mul.rn.f32 %r11, %r9, %r10;
 ; GROUP-NEXT:    st.b32 [%rd1], %r11;
-; GROUP-NEXT:  $L__BB0_8: // %exit
+; GROUP-NEXT:  $L__BB1_8: // %exit
 ; GROUP-NEXT:    ret;
 entry:
+  %a = load float, ptr %in
+  %pb = getelementptr float, ptr %in, i64 1
+  %b = load float, ptr %pb
+  %pc = getelementptr float, ptr %in, i64 2
+  %c = load float, ptr %pc
+  %pd = getelementptr float, ptr %in, i64 3
+  %d = load float, ptr %pd
   %v0 = fmul float %a, %b
   %v1 = fmul float %c, %d
   %v2 = fadd float %a, %c
