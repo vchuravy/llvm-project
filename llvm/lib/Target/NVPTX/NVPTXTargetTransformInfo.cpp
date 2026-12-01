@@ -13,6 +13,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
@@ -24,6 +25,7 @@
 #include "llvm/IR/NVVMIntrinsicUtils.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/NVPTXAddrSpace.h"
 #include "llvm/Transforms/InstCombine/InstCombiner.h"
@@ -32,6 +34,16 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "NVPTXtti"
+
+static cl::opt<bool> UnrollUpperBound(
+    "nvptx-unroll-upper-bound", cl::init(true), cl::Hidden,
+    cl::desc("Fully unroll NVPTX loops with an unknown trip count but a small "
+             "constant upper bound"));
+
+static cl::opt<unsigned> UnrollUpperBoundThreshold(
+    "nvptx-unroll-upper-bound-threshold", cl::init(300), cl::Hidden,
+    cl::desc("Full-unroll threshold for NVPTX loops with an unknown trip count "
+             "but a small constant upper bound"));
 
 // Whether the given intrinsic reads threadIdx.x/y/z.
 static bool readsThreadIndex(const IntrinsicInst *II) {
@@ -550,6 +562,21 @@ void NVPTXTTIImpl::getUnrollingPreferences(
   // beneficial.
   UP.Partial = UP.Runtime = true;
   UP.PartialThreshold = UP.Threshold / 4;
+
+  // A loop whose trip count is unknown but at most a few iterations (e.g. the
+  // inner loop of a small triangular nest) is not runtime-unrolled (its
+  // maximum trip count is too small), and ptxas unrolls it by 4 with a
+  // remainder loop. Unroll it fully to its upper bound instead: each copy
+  // exits early, and the code is straight-line. Raise the threshold for such
+  // loops, since each copy replaces a loop iteration with a compare and branch.
+  if (UnrollUpperBound) {
+    UP.UpperBound = true;
+    unsigned MaxTripCount = SE.getSmallConstantMaxTripCount(L);
+    if (MaxTripCount && MaxTripCount <= UP.MaxUpperBound &&
+        !SE.getSmallConstantTripCount(L) &&
+        UP.Threshold < UnrollUpperBoundThreshold)
+      UP.Threshold = UnrollUpperBoundThreshold;
+  }
 }
 
 void NVPTXTTIImpl::getPeelingPreferences(Loop *L, ScalarEvolution &SE,
