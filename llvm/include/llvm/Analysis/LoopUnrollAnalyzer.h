@@ -95,6 +95,7 @@ private:
   LLVM_ABI bool visitCastInst(CastInst &I);
   LLVM_ABI bool visitCmpInst(CmpInst &I);
   LLVM_ABI bool visitPHINode(PHINode &PN);
+  LLVM_ABI bool visitSelectInst(SelectInst &SI);
 };
 }
 #endif

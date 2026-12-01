@@ -187,6 +187,25 @@ bool UnrolledInstAnalyzer::visitCmpInst(CmpInst &I) {
   return Base::visitCmpInst(I);
 }
 
+/// Try to simplify a select whose condition becomes known after unrolling, such
+/// as the clamped upper bound of a triangular inner loop.
+bool UnrolledInstAnalyzer::visitSelectInst(SelectInst &SI) {
+  auto Simplified = [&](Value *V) {
+    if (Value *S = SimplifiedValues.lookup(V))
+      return S;
+    return V;
+  };
+  Value *Cond = Simplified(SI.getCondition());
+  Value *TrueV = Simplified(SI.getTrueValue());
+  Value *FalseV = Simplified(SI.getFalseValue());
+  if (Value *V = simplifySelectInst(Cond, TrueV, FalseV, FastMathFlags(),
+                                    SimplifyQuery(SI.getDataLayout()))) {
+    SimplifiedValues[&SI] = V;
+    return true;
+  }
+  return Base::visitSelectInst(SI);
+}
+
 bool UnrolledInstAnalyzer::visitPHINode(PHINode &PN) {
   // Run base visitor first. This way we can gather some useful for later
   // analysis information.

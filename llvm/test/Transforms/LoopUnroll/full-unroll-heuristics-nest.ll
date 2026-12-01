@@ -121,3 +121,57 @@ outer.latch:
 exit:
   ret void
 }
+
+; The inner loop runs over i+1:4, with the upper bound clamped by a select as
+; Julia emits for ranges. The select must fold once i is known.
+; NEST-LABEL: @clamped_range(
+; NEST-NOT:     %i = phi
+; NEST:         ret void
+; NONEST-LABEL: @clamped_range(
+; NONEST:       %i = phi
+define void @clamped_range(ptr addrspace(3) %base) {
+entry:
+  br label %outer
+
+outer:
+  %i = phi i64 [ 1, %entry ], [ %i.next, %outer.latch ]
+  %lo = add nuw nsw i64 %i, 1
+  %empty = icmp ugt i64 %i, 3
+  %hi = select i1 %empty, i64 %i, i64 4
+  %p = getelementptr float, ptr addrspace(3) %base, i64 %i
+  %init = load float, ptr addrspace(3) %p, align 4
+  br i1 %empty, label %outer.latch, label %inner.ph
+
+inner.ph:
+  br label %inner
+
+inner:
+  %acc = phi float [ %init, %inner.ph ], [ %acc.next, %inner ]
+  %j = phi i64 [ %lo, %inner.ph ], [ %j.next, %inner ]
+  %row = mul nuw nsw i64 %j, 4
+  %idx = add nuw nsw i64 %row, %i
+  %q = getelementptr float, ptr addrspace(3) %base, i64 %idx
+  %v = load float, ptr addrspace(3) %q, align 4
+  %acc.next = fsub float %acc, %v
+  %done = icmp eq i64 %j, %hi
+  %j.next = add nuw nsw i64 %j, 1
+  br i1 %done, label %inner.exit, label %inner
+
+inner.exit:
+  %acc.lcssa = phi float [ %acc.next, %inner ]
+  br label %outer.latch
+
+outer.latch:
+  %sum = phi float [ %init, %outer ], [ %acc.lcssa, %inner.exit ]
+  %drow = mul nuw nsw i64 %i, 5
+  %d.p = getelementptr float, ptr addrspace(3) %base, i64 %drow
+  %d = load float, ptr addrspace(3) %d.p, align 4
+  %r = fdiv float %sum, %d
+  store float %r, ptr addrspace(3) %p, align 4
+  %last = icmp eq i64 %i, 4
+  %i.next = add nuw nsw i64 %i, 1
+  br i1 %last, label %exit, label %outer
+
+exit:
+  ret void
+}
