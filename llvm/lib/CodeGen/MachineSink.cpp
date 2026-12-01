@@ -76,6 +76,15 @@ static cl::opt<bool> SinkPDomCountAllUses(
              "outside that block too"),
     cl::init(false), cl::Hidden);
 
+// Prototype: in isProfitableToSinkTo, a sink into a post-dominating block with no
+// use there saves no executions; with this option it is taken only if it does not
+// lengthen more live ranges (operands that die at MI) than it shortens (defs).
+static cl::opt<bool> SinkPDomPressureAware(
+    "machine-sink-pdom-pressure-aware",
+    cl::desc("When sinking into a post-dominating block, require that the sink "
+             "does not extend more operand live ranges than it shortens"),
+    cl::init(false), cl::Hidden);
+
 static cl::opt<bool> UseBlockFreqInfo(
     "machine-sink-bfi",
     cl::desc("Use block frequency info to find successors to sink"),
@@ -1228,8 +1237,31 @@ bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
     if ((UseBlock == SuccToSinkTo || SinkPDomCountAllUses) && !UseInst.isPHI())
       NonPHIUse = true;
   }
-  if (!NonPHIUse)
-    return true;
+  if (!NonPHIUse) {
+    if (!SinkPDomPressureAware)
+      return true;
+    SmallSet<Register, 4> Uses;
+    unsigned Shortened = 0, Extended = 0;
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isReg() || !MO.getReg().isVirtual())
+        continue;
+      if (MO.isDef()) {
+        ++Shortened;
+        continue;
+      }
+      if (!Uses.insert(MO.getReg()).second)
+        continue;
+      // The operand is live into SuccToSinkTo anyway if another use is there or below.
+      bool LiveAnyway = false;
+      for (MachineInstr &U : MRI->use_nodbg_instructions(MO.getReg()))
+        if (&U != &MI && DT->dominates(SuccToSinkTo, U.getParent())) {
+          LiveAnyway = true;
+          break;
+        }
+      Extended += !LiveAnyway;
+    }
+    return Extended <= Shortened;
+  }
 
   // If SuccToSinkTo post dominates then also it may be profitable if MI
   // can further profitably sinked into another block in next round.
