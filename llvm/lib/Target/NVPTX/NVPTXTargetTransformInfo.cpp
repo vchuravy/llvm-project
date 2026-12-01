@@ -13,6 +13,7 @@
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/CodeGen/BasicTTIImpl.h"
@@ -550,6 +551,22 @@ void NVPTXTTIImpl::getUnrollingPreferences(
   // beneficial.
   UP.Partial = UP.Runtime = true;
   UP.PartialThreshold = UP.Threshold / 4;
+
+  // A loop whose trip count is unknown but at most a few iterations (e.g. the
+  // inner loop of a small triangular nest) is not runtime-unrolled (its
+  // maximum trip count is too small), and ptxas unrolls it by 4 with a
+  // remainder loop. Unroll it fully to its upper bound instead: each copy
+  // exits early, and the code is straight-line. Raise the threshold for such
+  // loops, since each copy replaces a loop iteration with a compare and branch.
+  const NVPTXOptions &CLOpts = ST->getCLOpts();
+  if (CLOpts.unroll_upper_bound) {
+    UP.UpperBound = true;
+    unsigned MaxTripCount = SE.getSmallConstantMaxTripCount(L);
+    if (MaxTripCount && MaxTripCount <= UP.MaxUpperBound &&
+        !SE.getSmallConstantTripCount(L) &&
+        UP.Threshold < CLOpts.unroll_upper_bound_threshold)
+      UP.Threshold = CLOpts.unroll_upper_bound_threshold;
+  }
 }
 
 void NVPTXTTIImpl::getPeelingPreferences(Loop *L, ScalarEvolution &SE,

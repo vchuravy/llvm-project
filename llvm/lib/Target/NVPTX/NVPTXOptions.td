@@ -100,6 +100,12 @@ defm : BoolField<"disable-nvptx-load-store-vectorizer", "false",
 defm : BoolField<"disable-nvptx-require-structured-cfg", "false",
   "Transitional flag to turn off NVPTX's requirement on preserving structured CFG. The requirement should be disabled only when unexpected regressions happen.">;
 
+// NVPTXTargetTransformInfo.cpp
+defm : BoolField<"nvptx-unroll-upper-bound", "true",
+  "Fully unroll NVPTX loops with an unknown trip count but a small constant upper bound">;
+defm : ValueField<"nvptx-unroll-upper-bound-threshold", "unsigned", "300",
+  "Full-unroll threshold for NVPTX loops with an unknown trip count but a small constant upper bound">;
+
 // NVPTXUtilities.cpp
 defm : BoolField<"nvptx-force-min-byval-param-align", "false",
   "NVPTX Specific: force 4-byte minimal alignment for byval params of device functions.">;
