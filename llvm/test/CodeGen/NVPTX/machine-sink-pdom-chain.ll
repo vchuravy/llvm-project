@@ -2,6 +2,8 @@
 ; RUN: llc < %s -mtriple=nvptx64-nvidia-cuda -mcpu=sm_75 | FileCheck %s --check-prefix=DEFAULT
 ; RUN: llc < %s -mtriple=nvptx64-nvidia-cuda -mcpu=sm_75 -machine-sink-pdom-count-all-uses \
 ; RUN:   | FileCheck %s --check-prefix=ALLUSES
+; RUN: llc < %s -mtriple=nvptx64-nvidia-cuda -mcpu=sm_75 -machine-sink-pdom-group \
+; RUN:   | FileCheck %s --check-prefix=GROUP
 ; RUN: %if ptxas %{ llc < %s -mtriple=nvptx64-nvidia-cuda -mcpu=sm_75 | %ptxas-verify -arch=sm_75 %}
 
 ; Values computed in %entry and used only in %end. Sinking them into %body is
@@ -10,9 +12,12 @@
 ; MachineSink counts only uses in that block, so by default the values sink
 ; one block per iteration, past the slow paths, and their operands stay live
 ; across them. With -machine-sink-pdom-count-all-uses, the uses in %end count,
-; and the values stay in %body. (Reduced from a kernel with 47 inlined libdevice
+; and the values stay in %body. With -machine-sink-pdom-group, a value sinks only
+; if it (with the instructions that only feed it) does not extend more live
+; ranges than it shortens; here each value has two operands that die at it, so
+; it stays in %body. (Reduced from a kernel with 47 inlined libdevice
 ; sinf/cosf calls, whose range-reduction slow paths form such a chain: 240
-; registers after ptxas with the default, 67 with the option.)
+; registers after ptxas with the default, 67 with count-all-uses, 66 with group.)
 
 target triple = "nvptx64-nvidia-cuda"
 
@@ -122,6 +127,59 @@ define void @chain(ptr %out, float %a, float %b, float %c, float %d, i1 %early, 
 ; ALLUSES-NEXT:    st.b32 [%rd1], %r11;
 ; ALLUSES-NEXT:  $L__BB0_8: // %exit
 ; ALLUSES-NEXT:    ret;
+;
+; GROUP-LABEL: chain(
+; GROUP:       {
+; GROUP-NEXT:    .reg .pred %p<8>;
+; GROUP-NEXT:    .reg .b16 %rs<9>;
+; GROUP-NEXT:    .reg .b32 %r<12>;
+; GROUP-NEXT:    .reg .b64 %rd<2>;
+; GROUP-EMPTY:
+; GROUP-NEXT:  // %bb.0: // %entry
+; GROUP-NEXT:    ld.param.b8 %rs7, [chain_param_5];
+; GROUP-NEXT:    and.b16 %rs8, %rs7, 1;
+; GROUP-NEXT:    setp.ne.b16 %p4, %rs8, 0;
+; GROUP-NEXT:    @%p4 bra $L__BB0_8;
+; GROUP-NEXT:  // %bb.1: // %body
+; GROUP-NEXT:    ld.param.b8 %rs1, [chain_param_8];
+; GROUP-NEXT:    and.b16 %rs2, %rs1, 1;
+; GROUP-NEXT:    ld.param.b8 %rs3, [chain_param_7];
+; GROUP-NEXT:    and.b16 %rs4, %rs3, 1;
+; GROUP-NEXT:    setp.ne.b16 %p2, %rs4, 0;
+; GROUP-NEXT:    ld.param.b8 %rs5, [chain_param_6];
+; GROUP-NEXT:    and.b16 %rs6, %rs5, 1;
+; GROUP-NEXT:    setp.ne.b16 %p1, %rs6, 0;
+; GROUP-NEXT:    ld.param.b64 %rd1, [chain_param_0];
+; GROUP-NEXT:    ld.param.b32 %r5, [chain_param_1];
+; GROUP-NEXT:    ld.param.b32 %r6, [chain_param_2];
+; GROUP-NEXT:    mul.rn.f32 %r1, %r5, %r6;
+; GROUP-NEXT:    ld.param.b32 %r7, [chain_param_3];
+; GROUP-NEXT:    ld.param.b32 %r8, [chain_param_4];
+; GROUP-NEXT:    mul.rn.f32 %r2, %r7, %r8;
+; GROUP-NEXT:    add.rn.f32 %r3, %r5, %r7;
+; GROUP-NEXT:    add.rn.f32 %r4, %r6, %r8;
+; GROUP-NEXT:    not.pred %p5, %p1;
+; GROUP-NEXT:    @%p5 bra $L__BB0_3;
+; GROUP-NEXT:  // %bb.2: // %slow0
+; GROUP-NEXT:    st.volatile.b32 [%rd1], 0;
+; GROUP-NEXT:  $L__BB0_3: // %join0
+; GROUP-NEXT:    setp.ne.b16 %p3, %rs2, 0;
+; GROUP-NEXT:    not.pred %p6, %p2;
+; GROUP-NEXT:    @%p6 bra $L__BB0_5;
+; GROUP-NEXT:  // %bb.4: // %slow1
+; GROUP-NEXT:    st.volatile.b32 [%rd1], 1065353216;
+; GROUP-NEXT:  $L__BB0_5: // %join1
+; GROUP-NEXT:    not.pred %p7, %p3;
+; GROUP-NEXT:    @%p7 bra $L__BB0_7;
+; GROUP-NEXT:  // %bb.6: // %slow2
+; GROUP-NEXT:    st.volatile.b32 [%rd1], 1073741824;
+; GROUP-NEXT:  $L__BB0_7: // %end
+; GROUP-NEXT:    add.rn.f32 %r9, %r1, %r2;
+; GROUP-NEXT:    add.rn.f32 %r10, %r3, %r4;
+; GROUP-NEXT:    mul.rn.f32 %r11, %r9, %r10;
+; GROUP-NEXT:    st.b32 [%rd1], %r11;
+; GROUP-NEXT:  $L__BB0_8: // %exit
+; GROUP-NEXT:    ret;
 entry:
   %v0 = fmul float %a, %b
   %v1 = fmul float %c, %d
