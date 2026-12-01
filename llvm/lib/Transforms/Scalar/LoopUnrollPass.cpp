@@ -502,8 +502,12 @@ bool LoopNestUnrollCostAnalyzer::simulateSubloop(const Loop *Sub,
       ExitBB = Exits.front().second;
       return true;
     }
-    LLVM_DEBUG(dbgs().indent(3) << "Not analyzing loop cost: inner loop "
-                                   "control flow does not fold.\n");
+    LLVM_DEBUG(dbgs().indent(3)
+               << "Not analyzing loop cost: inner loop control flow does not "
+                  "fold (loop "
+               << Sub->getHeader()->getName() << ", iteration " << Iteration
+               << ", " << Exits.size() << " exits"
+               << (TookBackedge ? ", backedge" : "") << ").\n");
     return false;
   }
 }
