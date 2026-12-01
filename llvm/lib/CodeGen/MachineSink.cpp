@@ -85,6 +85,37 @@ static cl::opt<bool> SinkPDomPressureAware(
              "does not extend more operand live ranges than it shortens"),
     cl::init(false), cl::Hidden);
 
+// Prototype: like -machine-sink-pdom-pressure-aware, but the cost is computed for
+// the group of MI and the instructions in its block that only feed it
+// (transitively), since those follow MI in later steps. The group's outputs are
+// MI's defs; its inputs are the registers it reads that are defined elsewhere.
+static cl::opt<bool> SinkPDomGroup(
+    "machine-sink-pdom-group",
+    cl::desc("When sinking into a post-dominating block without a use there, "
+             "require that sinking MI and its single-use feeders does not "
+             "extend more live ranges than it shortens"),
+    cl::init(false), cl::Hidden);
+static cl::opt<bool> SinkPDomGroupStrict(
+    "machine-sink-pdom-group-strict",
+    cl::desc("With -machine-sink-pdom-group, require a strict decrease"),
+    cl::init(false), cl::Hidden);
+static cl::opt<bool> SinkPDomGroupWeighted(
+    "machine-sink-pdom-group-weighted",
+    cl::desc("With -machine-sink-pdom-group, weight registers by size in "
+             "32-bit units"),
+    cl::init(false), cl::Hidden);
+static cl::opt<bool> SinkPDomGroupMove(
+    "machine-sink-pdom-group-move",
+    cl::desc("With -machine-sink-pdom-group, move the feeders together with "
+             "MI instead of letting them follow in later steps"),
+    cl::init(false), cl::Hidden);
+static cl::opt<unsigned> SinkPDomGroupMaxSize(
+    "machine-sink-pdom-group-max-size",
+    cl::desc("Maximum number of instructions in a sink group; larger groups "
+             "sink as without -machine-sink-pdom-group"),
+    cl::init(256),
+    cl::Hidden);
+
 static cl::opt<bool> UseBlockFreqInfo(
     "machine-sink-bfi",
     cl::desc("Use block frequency info to find successors to sink"),
@@ -154,6 +185,13 @@ class MachineSinking {
   /// Record of DBG_VALUE uses of vregs in a block, so that we can identify
   /// debug instructions to sink.
   SmallDenseMap<Register, TinyPtrVector<SeenDbgUser>> SeenDbgUsers;
+
+  // -machine-sink-pdom-group: the feeders of SinkGroupFor that move with it when
+  // it is sunk into SinkGroupTo (set by isProfitableToSinkGroup).
+  MachineInstr *SinkGroupFor = nullptr;
+  MachineBasicBlock *SinkGroupTo = nullptr;
+  SmallPtrSet<MachineInstr *, 16> SinkGroup;
+
 
   /// Record of debug variables that have had their locations set in the
   /// current block.
@@ -239,6 +277,9 @@ private:
   aggressivelySinkIntoCycle(CycleRef Cycle, MachineInstr &I,
                             DenseMap<SinkItem, MachineInstr *> &SunkInstrs);
 
+  bool isProfitableToSinkGroup(MachineInstr &MI, MachineBasicBlock *MBB,
+                               MachineBasicBlock *SuccToSinkTo);
+  unsigned sinkGroupFeeders(MachineInstr &MI, MachineBasicBlock &MBB);
   bool isProfitableToSinkTo(Register Reg, MachineInstr &MI,
                             MachineBasicBlock *MBB,
                             MachineBasicBlock *SuccToSinkTo,
@@ -952,6 +993,15 @@ bool MachineSinking::ProcessBlock(MachineBasicBlock &MBB) {
     if (SinkInstruction(MI, SawStore, AllSuccessors)) {
       ++NumSunk;
       MadeChange = true;
+      if (SinkGroupFor == &MI) {
+        // Step I past the feeders that leave the block with MI.
+        while (!ProcessedBegin && SinkGroup.count(&*I)) {
+          ProcessedBegin = I == MBB.begin();
+          if (!ProcessedBegin)
+            --I;
+        }
+        NumSunk += sinkGroupFeeders(MI, MBB);
+      }
     }
 
     // If we just processed the first instruction in the block, we're done.
@@ -1211,6 +1261,168 @@ bool MachineSinking::registerPressureExceedsLimit(
   return false;
 }
 
+using MIRegs = std::pair<MachineInstr *, SmallVector<Register, 2>>;
+static void performSink(MachineInstr &MI, MachineBasicBlock &SuccToSinkTo,
+                        MachineBasicBlock::iterator InsertPos,
+                        ArrayRef<MIRegs> DbgValuesToSink);
+
+/// Prototype (-machine-sink-pdom-group): MI is about to be sunk from MBB into
+/// SuccToSinkTo, which post-dominates MBB and contains no use of MI's defs, so
+/// the sink only changes live ranges. MachineSink moves an expression one
+/// instruction at a time: the feeders of MI follow it in a later step. Decide
+/// for the whole group G = MI plus the instructions in MBB whose defs are only
+/// read inside G (transitively) and that could move with it. Sinking G removes
+/// MI's defs from the live set across the moved region and adds G's inputs
+/// that are not live into SuccToSinkTo anyway.
+bool MachineSinking::isProfitableToSinkGroup(MachineInstr &MI,
+                                             MachineBasicBlock *MBB,
+                                             MachineBasicBlock *SuccToSinkTo) {
+  auto Weight = [&](Register R) -> unsigned {
+    if (!SinkPDomGroupWeighted)
+      return 1;
+    unsigned Bits = TRI->getRegSizeInBits(*MRI->getRegClass(R));
+    return std::max(1u, (Bits + 31) / 32);
+  };
+  // Could I move together with the group (if all its defs are only read there)?
+  auto Movable = [&](MachineInstr &I) {
+    bool SawStore = true; // only loads that no store can clobber
+    if (I.isPHI() || I.isDebugOrPseudoInstr() || I.isConvergent() ||
+        !I.isSafeToMove(SawStore) || !TII->shouldSink(I))
+      return false;
+    for (const MachineOperand &MO : I.operands()) {
+      if (!MO.isReg() || !MO.getReg())
+        continue;
+      if (MO.getReg().isPhysical()) {
+        if (MO.isDef() && (!MO.isDead() || SuccToSinkTo->isLiveIn(MO.getReg())))
+          return false;
+        if (MO.isUse() && !MRI->isConstantPhysReg(MO.getReg()) &&
+            !TII->isIgnorableUse(I, I.getOperandNo(&MO)))
+          return false;
+      }
+    }
+    return true;
+  };
+
+  // Grow the group: a feeder joins once every non-debug use operand of its defs
+  // is read by a member. Count those reads as members are added (linear).
+  SmallPtrSet<MachineInstr *, 16> Group;
+  SmallVector<MachineInstr *, 16> Worklist;
+  SmallDenseMap<MachineInstr *, std::pair<unsigned, unsigned>, 16> Reads;
+  Group.insert(&MI);
+  Worklist.push_back(&MI);
+  while (!Worklist.empty() && Group.size() < SinkPDomGroupMaxSize) {
+    MachineInstr *Member = Worklist.pop_back_val();
+    for (const MachineOperand &MO : Member->uses()) {
+      if (!MO.isReg() || !MO.getReg().isVirtual())
+        continue;
+      MachineInstr *Def = MRI->getVRegDef(MO.getReg());
+      if (!Def || Group.count(Def))
+        continue;
+      auto [It, New] = Reads.try_emplace(Def, 0, 0);
+      if (New) {
+        // Without -machine-sink-pdom-group-move, feeders follow MI one step
+        // behind, so earlier feeders can still be in a dominating block.
+        if (!Movable(*Def) ||
+            (Def->getParent() != MBB &&
+             (SinkPDomGroupMove || !DT->dominates(Def->getParent(), MBB)))) {
+          It->second.second = ~0u; // never joins
+        } else {
+          for (const MachineOperand &D : Def->defs())
+            if (D.getReg().isVirtual())
+              It->second.second += std::distance(
+                  MRI->use_nodbg_begin(D.getReg()), MRI->use_nodbg_end());
+        }
+      }
+      if (++It->second.first == It->second.second) {
+        Group.insert(Def);
+        Worklist.push_back(Def);
+        if (Group.size() >= SinkPDomGroupMaxSize)
+          break;
+      }
+    }
+  }
+
+  // Too large to analyze: keep the upstream behavior (sink).
+  if (Group.size() >= SinkPDomGroupMaxSize) {
+    LLVM_DEBUG(dbgs() << "Sink group too large for " << MI);
+    return true;
+  }
+
+  unsigned Shortened = 0, Extended = 0;
+  for (const MachineOperand &MO : MI.defs())
+    if (MO.getReg().isVirtual())
+      Shortened += Weight(MO.getReg());
+  SmallSet<Register, 8> Inputs;
+  for (MachineInstr *Member : Group) {
+    for (const MachineOperand &MO : Member->uses()) {
+      if (!MO.isReg() || !MO.getReg().isVirtual())
+        continue;
+      Register R = MO.getReg();
+      MachineInstr *Def = MRI->getVRegDef(R);
+      if (Def && Group.count(Def))
+        continue;
+      if (!Inputs.insert(R).second)
+        continue;
+      // Live into SuccToSinkTo anyway if a reader outside the group is there or
+      // below.
+      bool LiveAnyway = false;
+      for (MachineInstr &U : MRI->use_nodbg_instructions(R))
+        if (!Group.count(&U) && DT->dominates(SuccToSinkTo, U.getParent())) {
+          LiveAnyway = true;
+          break;
+        }
+      if (!LiveAnyway)
+        Extended += Weight(R);
+    }
+  }
+  LLVM_DEBUG(dbgs() << "Sink group of " << Group.size() << " for " << MI
+                    << "  shortened " << Shortened << ", extended " << Extended
+                    << "\n");
+  bool Profitable =
+      SinkPDomGroupStrict ? Extended < Shortened : Extended <= Shortened;
+  if (Profitable && Group.size() > 1 && SinkPDomGroupMove) {
+    // Remember the feeders: they move together with MI (sinkGroupFeeders).
+    Group.erase(&MI);
+    SinkGroupFor = &MI;
+    SinkGroupTo = SuccToSinkTo;
+    SinkGroup = std::move(Group);
+  }
+  return Profitable;
+}
+
+/// -machine-sink-pdom-group: MI was just sunk; move its recorded feeders from
+/// MBB in front of it, in their original order. Their only non-debug readers are
+/// in the group, and isProfitableToSinkGroup checked that they can move.
+unsigned MachineSinking::sinkGroupFeeders(MachineInstr &MI,
+                                          MachineBasicBlock &MBB) {
+  unsigned N = 0;
+  if (SinkGroupFor != &MI || MI.getParent() != SinkGroupTo) {
+    SinkGroupFor = nullptr;
+    SinkGroup.clear();
+    return 0;
+  }
+  SmallVector<MachineInstr *, 16> Ordered;
+  for (MachineInstr &I : MBB)
+    if (SinkGroup.count(&I))
+      Ordered.push_back(&I);
+  for (MachineInstr *I : Ordered) {
+    // Debug users not dominated by the new position lose their location.
+    for (const MachineOperand &D : I->defs()) {
+      if (!D.getReg().isVirtual())
+        continue;
+      for (MachineInstr &U : make_early_inc_range(MRI->use_instructions(D.getReg())))
+        if (U.isDebugValue() && (U.getParent() == &MBB ||
+                                 !DT->dominates(SinkGroupTo, U.getParent())))
+          U.setDebugValueUndef();
+    }
+    performSink(*I, *SinkGroupTo, MI.getIterator(), {});
+    ++N;
+  }
+  SinkGroupFor = nullptr;
+  SinkGroup.clear();
+  return N;
+}
+
 /// isProfitableToSinkTo - Return true if it is profitable to sink MI.
 bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
                                           MachineBasicBlock *MBB,
@@ -1238,6 +1450,8 @@ bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
       NonPHIUse = true;
   }
   if (!NonPHIUse) {
+    if (SinkPDomGroup)
+      return isProfitableToSinkGroup(MI, MBB, SuccToSinkTo);
     if (!SinkPDomPressureAware)
       return true;
     SmallSet<Register, 4> Uses;
@@ -1580,7 +1794,6 @@ static bool attemptDebugCopyProp(MachineInstr &SinkInst, MachineInstr &DbgMI,
   return true;
 }
 
-using MIRegs = std::pair<MachineInstr *, SmallVector<Register, 2>>;
 /// Sink an instruction and its associated debug instructions.
 static void performSink(MachineInstr &MI, MachineBasicBlock &SuccToSinkTo,
                         MachineBasicBlock::iterator InsertPos,
@@ -1806,6 +2019,8 @@ bool MachineSinking::aggressivelySinkIntoCycle(
 /// instruction out of its current block into a successor.
 bool MachineSinking::SinkInstruction(MachineInstr &MI, bool &SawStore,
                                      AllSuccsCache &AllSuccessors) {
+  SinkGroupFor = nullptr;
+  SinkGroup.clear();
   // Don't sink instructions that the target prefers not to sink.
   if (!TII->shouldSink(MI))
     return false;
