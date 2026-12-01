@@ -68,6 +68,14 @@ using namespace llvm;
 
 #define DEBUG_TYPE "machine-sink"
 
+// Prototype: in isProfitableToSinkTo, a non-PHI use in any block (not only in the
+// post-dominating successor) means the sink must be justified by a later step.
+static cl::opt<bool> SinkPDomCountAllUses(
+    "machine-sink-pdom-count-all-uses",
+    cl::desc("When sinking into a post-dominating block, count non-PHI uses "
+             "outside that block too"),
+    cl::init(false), cl::Hidden);
+
 static cl::opt<bool> UseBlockFreqInfo(
     "machine-sink-bfi",
     cl::desc("Use block frequency info to find successors to sink"),
@@ -1217,7 +1225,7 @@ bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
   bool NonPHIUse = false;
   for (MachineInstr &UseInst : MRI->use_nodbg_instructions(Reg)) {
     MachineBasicBlock *UseBlock = UseInst.getParent();
-    if (UseBlock == SuccToSinkTo && !UseInst.isPHI())
+    if ((UseBlock == SuccToSinkTo || SinkPDomCountAllUses) && !UseInst.isPHI())
       NonPHIUse = true;
   }
   if (!NonPHIUse)
