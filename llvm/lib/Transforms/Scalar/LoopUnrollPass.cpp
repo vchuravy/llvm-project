@@ -142,6 +142,8 @@ TargetTransformInfo::UnrollingPreferences llvm::gatherUnrollingPreferences(
   if (Opts.unroll_max_iteration_count_to_analyze)
     UP.MaxIterationsCountToAnalyze =
         *Opts.unroll_max_iteration_count_to_analyze;
+  UP.AnalyzeLoopNests =
+      valueOr(Opts.unroll_analyze_loop_nests, UP.AnalyzeLoopNests);
 
   // Apply user values provided by argument
   if (UserThreshold) {
@@ -200,6 +202,397 @@ struct EstimatedUnrollCost {
 
 } // end anonymous namespace
 
+namespace {
+
+/// Estimates the cost of completely unrolling a loop nest.
+///
+/// This is the counterpart of analyzeLoopUnrollCost for loops that contain
+/// other loops. Each iteration of the outer loop is simulated as in the
+/// innermost case. When the simulation reaches the header of an inner loop,
+/// that loop is simulated iteration by iteration, using the values that are
+/// known in the current outer iteration, until it takes an exit. This only
+/// succeeds if every branch that controls an inner loop folds to a constant,
+/// that is, if the inner loops have constant trip counts once the outer loop
+/// is unrolled. After the outer loop is fully unrolled its inner loops become
+/// sibling loops, which the unroller revisits and can then fully unroll too.
+///
+/// Because an inner instruction executes several times per outer iteration,
+/// instruction instances cannot be keyed by the outer iteration alone, as in
+/// analyzeLoopUnrollCost. Instead each executed instance becomes a node that
+/// records the instances of its operands, and the unrolled cost is the cost of
+/// all non-free nodes that the observable instructions (side effects, branches
+/// that do not fold, values that leave the loop) depend on.
+class LoopNestUnrollCostAnalyzer {
+public:
+  LoopNestUnrollCostAnalyzer(const Loop *L, ScalarEvolution &SE,
+                             const SmallPtrSetImpl<const Value *> &EphValues,
+                             const TargetTransformInfo &TTI,
+                             unsigned MaxUnrolledLoopSize,
+                             unsigned MaxIterationsCountToAnalyze,
+                             unsigned MaxInstsToAnalyze)
+      : L(L), SE(SE), EphValues(EphValues), TTI(TTI),
+        MaxUnrolledLoopSize(MaxUnrolledLoopSize),
+        MaxIterationsCountToAnalyze(MaxIterationsCountToAnalyze),
+        MaxInstsToAnalyze(MaxInstsToAnalyze),
+        CostKind(L->getHeader()->getParent()->hasMinSize()
+                     ? TargetTransformInfo::TCK_CodeSize
+                     : TargetTransformInfo::TCK_SizeAndLatency) {}
+
+  std::optional<EstimatedUnrollCost> run(unsigned TripCount);
+
+private:
+  using Edge = std::pair<BasicBlock *, BasicBlock *>;
+
+  /// One executed instance of an instruction.
+  struct Node {
+    InstructionCost Cost;
+    unsigned DepsBegin, DepsEnd;
+    bool IsFree;
+    bool IsCounted;
+  };
+
+  const Loop *L;
+  ScalarEvolution &SE;
+  const SmallPtrSetImpl<const Value *> &EphValues;
+  const TargetTransformInfo &TTI;
+  unsigned MaxUnrolledLoopSize;
+  unsigned MaxIterationsCountToAnalyze;
+  unsigned MaxInstsToAnalyze;
+  TargetTransformInfo::TargetCostKind CostKind;
+
+  SmallVector<Node, 64> Nodes;
+  SmallVector<unsigned, 128> Deps;
+  /// The most recent instance of each instruction in the nest.
+  DenseMap<const Instruction *, unsigned> LastInstance;
+  DenseMap<Value *, Value *> SimplifiedValues;
+  std::optional<UnrolledInstAnalyzer> Analyzer;
+  /// Innermost loop of the nest that contains each block.
+  DenseMap<const BasicBlock *, const Loop *> BlockLoop;
+  SmallVector<unsigned, 16> Worklist;
+
+  InstructionCost UnrolledCost = 0;
+  InstructionCost RolledDynamicCost = 0;
+  unsigned NumInstsAnalyzed = 0;
+
+  std::optional<unsigned> instanceOf(Value *V) const {
+    if (auto *I = dyn_cast<Instruction>(V)) {
+      auto It = LastInstance.find(I);
+      if (It != LastInstance.end())
+        return It->second;
+    }
+    return std::nullopt;
+  }
+
+  Value *simplified(Value *V) const {
+    if (Value *S = SimplifiedValues.lookup(V))
+      return S;
+    return V;
+  }
+
+  void markLive(unsigned Id);
+  bool seedHeaderPHIs(const Loop *Cur, BasicBlock *From);
+  bool visitInstruction(Instruction &I);
+  bool simulateIteration(const Loop *Cur, SmallSetVector<Edge, 4> &Exits,
+                         bool &TookBackedge);
+  bool simulateSubloop(const Loop *Sub, BasicBlock *&ExitBB);
+};
+
+} // end anonymous namespace
+
+void LoopNestUnrollCostAnalyzer::markLive(unsigned Id) {
+  assert(Worklist.empty() && "Must start with an empty worklist");
+  Worklist.push_back(Id);
+  while (!Worklist.empty()) {
+    Node &N = Nodes[Worklist.pop_back_val()];
+    if (N.IsCounted)
+      continue;
+    N.IsCounted = true;
+    if (!N.IsFree)
+      UnrolledCost += N.Cost;
+    Worklist.append(Deps.begin() + N.DepsBegin, Deps.begin() + N.DepsEnd);
+  }
+}
+
+/// Bind the header PHIs of \p Cur to their incoming values from \p From, which
+/// is either the preheader or the latch. Header PHIs are free after unrolling.
+/// A PHI is only simplified when its incoming value is a known constant, like
+/// in the innermost analysis.
+bool LoopNestUnrollCostAnalyzer::seedHeaderPHIs(const Loop *Cur,
+                                                BasicBlock *From) {
+  SmallVector<std::tuple<PHINode *, Value *, std::optional<unsigned>>, 4> Seeds;
+  for (PHINode &PN : Cur->getHeader()->phis()) {
+    if (PN.getNumIncomingValues() != 2)
+      return false;
+    Value *V = PN.getIncomingValueForBlock(From);
+    Seeds.push_back({&PN, simplified(V), instanceOf(V)});
+  }
+  for (auto &[PN, V, Dep] : Seeds) {
+    if (isa<Constant>(V))
+      SimplifiedValues[PN] = V;
+    else
+      SimplifiedValues.erase(PN);
+    unsigned Begin = Deps.size();
+    if (Dep)
+      Deps.push_back(*Dep);
+    LastInstance[PN] = Nodes.size();
+    Nodes.push_back({0, Begin, (unsigned)Deps.size(), /*IsFree=*/true,
+                     /*IsCounted=*/false});
+  }
+  return true;
+}
+
+bool LoopNestUnrollCostAnalyzer::visitInstruction(Instruction &I) {
+  if (EphValues.contains(&I))
+    return true;
+  if (++NumInstsAnalyzed > MaxInstsToAnalyze) {
+    LLVM_DEBUG(dbgs().indent(3) << "Exceeded instruction budget.. exiting.\n");
+    return false;
+  }
+
+  RolledDynamicCost += TTI.getInstructionCost(&I, CostKind);
+
+  // Header PHIs were bound when their iteration started.
+  if (auto *PN = dyn_cast<PHINode>(&I))
+    if (BlockLoop.lookup(PN->getParent())->getHeader() == PN->getParent())
+      return true;
+
+  // SimplifiedValues is shared by all iterations and is not cleared between
+  // them. This is safe because every instruction forgets its old value when
+  // it is visited again, and a value is only looked up when it is used: a
+  // non-PHI use is dominated by its definition, so the definition was visited
+  // earlier in the same iteration of its loop, and the only PHIs that look at
+  // their incoming values are header PHIs (bound from the preheader or latch)
+  // and single-incoming PHIs (whose incoming block was just visited).
+  SimplifiedValues.erase(&I);
+  bool IsFree;
+  if (auto *PN = dyn_cast<PHINode>(&I); PN && PN->getNumIncomingValues() == 1) {
+    // A single-incoming PHI, such as the LCSSA PHI of an inner loop, is a copy
+    // of its incoming value and disappears once the inner loop is unrolled.
+    Value *V = simplified(PN->getIncomingValue(0));
+    if (isa<Constant>(V))
+      SimplifiedValues[PN] = V;
+    IsFree = true;
+  } else {
+    IsFree = Analyzer->visit(I);
+  }
+  unsigned Begin = Deps.size();
+  for (Value *Op : I.operands())
+    if (auto Dep = instanceOf(Op))
+      Deps.push_back(*Dep);
+
+  InstructionCost Cost = 0;
+  if (!IsFree) {
+    SmallVector<Value *, 4> Operands;
+    transform(I.operands(), std::back_inserter(Operands),
+              [&](Value *Op) { return simplified(Op); });
+    Cost = TTI.getInstructionCost(&I, Operands, CostKind);
+  }
+  unsigned Id = Nodes.size();
+  LastInstance[&I] = Id;
+  Nodes.push_back({Cost, Begin, (unsigned)Deps.size(), IsFree,
+                   /*IsCounted=*/false});
+  if (IsFree)
+    return true;
+
+  // Can't properly model a cost of a call.
+  if (auto *CI = dyn_cast<CallInst>(&I)) {
+    const Function *Callee = CI->getCalledFunction();
+    if (!Callee || TTI.isLoweredToCall(Callee)) {
+      LLVM_DEBUG(dbgs().indent(3) << "Can't analyze cost of loop with call\n");
+      return false;
+    }
+  }
+
+  if (I.mayHaveSideEffects())
+    markLive(Id);
+
+  if (UnrolledCost > MaxUnrolledLoopSize) {
+    LLVM_DEBUG({
+      dbgs().indent(3) << "Exceeded threshold.. exiting.\n";
+      dbgs().indent(3) << "UnrolledCost: " << UnrolledCost
+                       << ", MaxUnrolledLoopSize: " << MaxUnrolledLoopSize
+                       << "\n";
+    });
+    return false;
+  }
+  return true;
+}
+
+/// Simulate one iteration of \p Cur, whose header PHIs are already bound.
+/// Inner loops are simulated to completion. Edges that leave \p Cur are added
+/// to \p Exits, and \p TookBackedge is set if the latch branches back to the
+/// header.
+bool LoopNestUnrollCostAnalyzer::simulateIteration(
+    const Loop *Cur, SmallSetVector<Edge, 4> &Exits, bool &TookBackedge) {
+  SmallSetVector<BasicBlock *, 16> BBWorklist;
+  BBWorklist.insert(Cur->getHeader());
+  // Note that we *must not* cache the size, this loop grows the worklist.
+  for (unsigned Idx = 0; Idx != BBWorklist.size(); ++Idx) {
+    BasicBlock *BB = BBWorklist[Idx];
+
+    // Entering an inner loop: run it until it exits.
+    const Loop *BBLoop = BlockLoop.lookup(BB);
+    if (BBLoop != Cur) {
+      while (BBLoop->getParentLoop() != Cur)
+        BBLoop = BBLoop->getParentLoop();
+      if (BB != BBLoop->getHeader())
+        return false;
+      BasicBlock *ExitBB;
+      if (!simulateSubloop(BBLoop, ExitBB))
+        return false;
+      if (!Cur->contains(ExitBB)) {
+        LLVM_DEBUG(dbgs().indent(3)
+                   << "Not analyzing loop cost: inner loop exits the nest.\n");
+        return false;
+      }
+      BBWorklist.insert(ExitBB);
+      continue;
+    }
+
+    for (Instruction &I : *BB)
+      if (!visitInstruction(I))
+        return false;
+
+    Instruction *TI = BB->getTerminator();
+    auto getSimplifiedConstant = [&](Value *V) -> Constant * {
+      return dyn_cast<Constant>(simplified(V));
+    };
+    BasicBlock *KnownSucc = nullptr;
+    if (CondBrInst *BI = dyn_cast<CondBrInst>(TI)) {
+      if (auto *SimpleCond = getSimplifiedConstant(BI->getCondition())) {
+        if (isa<UndefValue>(SimpleCond))
+          KnownSucc = BI->getSuccessor(0);
+        else if (auto *SimpleCondVal = dyn_cast<ConstantInt>(SimpleCond))
+          KnownSucc = BI->getSuccessor(SimpleCondVal->isZero() ? 1 : 0);
+      }
+    } else if (SwitchInst *SI = dyn_cast<SwitchInst>(TI)) {
+      if (auto *SimpleCond = getSimplifiedConstant(SI->getCondition())) {
+        if (isa<UndefValue>(SimpleCond))
+          KnownSucc = SI->getSuccessor(0);
+        else if (auto *SimpleCondVal = dyn_cast<ConstantInt>(SimpleCond))
+          KnownSucc = SI->findCaseValue(SimpleCondVal)->getCaseSuccessor();
+      }
+    }
+
+    auto AddSucc = [&](BasicBlock *Succ) {
+      if (Succ == Cur->getHeader())
+        TookBackedge = true;
+      else if (Cur->contains(Succ))
+        BBWorklist.insert(Succ);
+      else
+        Exits.insert({BB, Succ});
+    };
+    if (KnownSucc) {
+      AddSucc(KnownSucc);
+      continue;
+    }
+    for (BasicBlock *Succ : successors(BB))
+      AddSucc(Succ);
+    if (auto Id = instanceOf(TI))
+      markLive(*Id);
+  }
+  return true;
+}
+
+/// Simulate the inner loop \p Sub from its preheader until it exits. This
+/// fails unless every iteration takes either the backedge or a single exit,
+/// i.e. unless the trip count of \p Sub is known in the current outer
+/// iteration.
+bool LoopNestUnrollCostAnalyzer::simulateSubloop(const Loop *Sub,
+                                                 BasicBlock *&ExitBB) {
+  BasicBlock *Preheader = Sub->getLoopPreheader();
+  BasicBlock *Latch = Sub->getLoopLatch();
+  if (!Preheader || !Latch)
+    return false;
+  for (unsigned Iteration = 0;; ++Iteration) {
+    if (Iteration >= MaxIterationsCountToAnalyze) {
+      LLVM_DEBUG(dbgs().indent(3) << "Not analyzing loop cost: inner trip "
+                                     "count too large or unknown.\n");
+      return false;
+    }
+    if (!seedHeaderPHIs(Sub, Iteration == 0 ? Preheader : Latch))
+      return false;
+    SmallSetVector<Edge, 4> Exits;
+    bool TookBackedge = false;
+    if (!simulateIteration(Sub, Exits, TookBackedge))
+      return false;
+    if (Exits.empty() && TookBackedge)
+      continue;
+    if (Exits.size() == 1 && !TookBackedge) {
+      ExitBB = Exits.front().second;
+      return true;
+    }
+    LLVM_DEBUG(dbgs().indent(3)
+               << "Not analyzing loop cost: inner loop control flow does not "
+                  "fold (loop "
+               << Sub->getHeader()->getName() << ", iteration " << Iteration
+               << ", " << Exits.size() << " exits"
+               << (TookBackedge ? ", backedge" : "") << ").\n");
+    return false;
+  }
+}
+
+std::optional<EstimatedUnrollCost>
+LoopNestUnrollCostAnalyzer::run(unsigned TripCount) {
+  for (const Loop *Sub : L->getLoopsInPreorder())
+    for (BasicBlock *BB : Sub->blocks())
+      BlockLoop[BB] = Sub;
+
+  LLVM_DEBUG(dbgs().indent(3)
+             << "Starting LoopUnroll profitability analysis of loop nest...\n");
+
+  // Exit edges taken in any iteration. The LCSSA PHIs on them keep the value
+  // of the last iteration that takes the edge alive.
+  SmallSetVector<Edge, 4> ExitWorklist;
+  for (unsigned Iteration = 0; Iteration < TripCount; ++Iteration) {
+    LLVM_DEBUG(dbgs().indent(3) << "Analyzing iteration " << Iteration << "\n");
+    if (!seedHeaderPHIs(L, Iteration == 0 ? L->getLoopPreheader()
+                                          : L->getLoopLatch()))
+      return std::nullopt;
+    Analyzer.emplace(Iteration, SimplifiedValues, SE, L);
+
+    bool TookBackedge = false;
+    if (!simulateIteration(L, ExitWorklist, TookBackedge))
+      return std::nullopt;
+
+    // If we found no optimization opportunities on the first iteration, we
+    // won't find them on later ones too.
+    if (UnrolledCost == RolledDynamicCost) {
+      LLVM_DEBUG({
+        dbgs().indent(3) << "No opportunities found.. exiting.\n";
+        dbgs().indent(3) << "UnrolledCost: " << UnrolledCost << "\n";
+      });
+      return std::nullopt;
+    }
+  }
+
+  for (auto [ExitingBB, ExitBB] : ExitWorklist)
+    for (PHINode &PN : ExitBB->phis())
+      if (auto Id = instanceOf(PN.getIncomingValueForBlock(ExitingBB)))
+        markLive(*Id);
+
+  LLVM_DEBUG({
+    dbgs().indent(3) << "Analysis finished:\n";
+    dbgs().indent(3) << "UnrolledCost: " << UnrolledCost
+                     << ", RolledDynamicCost: " << RolledDynamicCost << "\n";
+  });
+  if (!UnrolledCost.isValid() || !RolledDynamicCost.isValid())
+    return std::nullopt;
+  return {{unsigned(UnrolledCost.getValue()),
+           unsigned(RolledDynamicCost.getValue())}};
+}
+
+static std::optional<EstimatedUnrollCost> analyzeLoopNestUnrollCost(
+    const Loop *L, unsigned TripCount, ScalarEvolution &SE,
+    const SmallPtrSetImpl<const Value *> &EphValues,
+    const TargetTransformInfo &TTI, unsigned MaxUnrolledLoopSize,
+    unsigned MaxIterationsCountToAnalyze, unsigned MaxInstsToAnalyze) {
+  return LoopNestUnrollCostAnalyzer(L, SE, EphValues, TTI, MaxUnrolledLoopSize,
+                                    MaxIterationsCountToAnalyze,
+                                    MaxInstsToAnalyze)
+      .run(TripCount);
+}
+
 /// Figure out if the loop is worth full unrolling.
 ///
 /// Complete loop unrolling can make some loads constant, and we need to know
@@ -217,7 +610,7 @@ static std::optional<EstimatedUnrollCost> analyzeLoopUnrollCost(
     const Loop *L, unsigned TripCount, DominatorTree &DT, ScalarEvolution &SE,
     const SmallPtrSetImpl<const Value *> &EphValues,
     const TargetTransformInfo &TTI, unsigned MaxUnrolledLoopSize,
-    unsigned MaxIterationsCountToAnalyze) {
+    unsigned MaxIterationsCountToAnalyze, bool AnalyzeLoopNests) {
   // We want to be able to scale offsets by the trip count and add more offsets
   // to them without checking for overflows, and we already don't want to
   // analyze *massive* trip counts, so we force the max to be reasonably small.
@@ -225,20 +618,27 @@ static std::optional<EstimatedUnrollCost> analyzeLoopUnrollCost(
              (unsigned)(std::numeric_limits<int>::max() / 2) &&
          "The unroll iterations max is too large!");
 
-  // Only analyze inner loops. We can't properly estimate cost of nested loops
-  // and we won't visit inner loops again anyway.
-  if (!L->isInnermost()) {
-    LLVM_DEBUG(dbgs().indent(3)
-               << "Not analyzing loop cost: not an innermost loop.\n");
-    return std::nullopt;
-  }
-
   // Don't simulate loops with a big or unknown tripcount
   if (!TripCount || TripCount > MaxIterationsCountToAnalyze) {
     LLVM_DEBUG(dbgs().indent(3)
                << "Not analyzing loop cost: trip count "
                << (TripCount ? "too large" : "unknown") << ".\n");
     return std::nullopt;
+  }
+
+  // Loop nests are simulated separately: the inner loops are executed as part
+  // of each outer iteration, and only succeed if their trip counts become
+  // known once the outer loop is unrolled.
+  if (!L->isInnermost()) {
+    if (!AnalyzeLoopNests) {
+      LLVM_DEBUG(dbgs().indent(3)
+                 << "Not analyzing loop cost: not an innermost loop.\n");
+      return std::nullopt;
+    }
+    return analyzeLoopNestUnrollCost(
+        L, TripCount, SE, EphValues, TTI, MaxUnrolledLoopSize,
+        MaxIterationsCountToAnalyze,
+        getScalarOptions(*L).unroll_max_nest_insts_to_analyze);
   }
 
   SmallSetVector<BasicBlock *, 16> BBWorklist;
@@ -810,7 +1210,7 @@ static std::optional<unsigned> shouldFullUnroll(
   if (std::optional<EstimatedUnrollCost> Cost = analyzeLoopUnrollCost(
           L, FullUnrollTripCount, DT, SE, EphValues, TTI,
           UP.Threshold * UP.MaxPercentThresholdBoost / 100,
-          UP.MaxIterationsCountToAnalyze)) {
+          UP.MaxIterationsCountToAnalyze, UP.AnalyzeLoopNests)) {
     unsigned Boost =
         getFullUnrollBoostingFactor(*Cost, UP.MaxPercentThresholdBoost);
     unsigned BoostedThreshold = UP.Threshold * Boost / 100;
@@ -1177,6 +1577,11 @@ tryToUnrollLoop(Loop *L, DominatorTree &DT, LoopInfo *LI, ScalarEvolution &SE,
       ProvidedFullUnrollMaxCount);
   TargetTransformInfo::PeelingPreferences PP = gatherPeelingPreferences(
       L, SE, TTI, ProvidedAllowPeeling, ProvidedAllowProfileBasedPeeling, true);
+  // The loop nest analysis prices an outer loop as if its inner loops were
+  // fully unrolled afterwards. Only the loop pass revisits the inner loops
+  // that full unrolling clones; the function pass builds its worklist once.
+  if (!OnlyFullUnroll)
+    UP.AnalyzeLoopNests = false;
 
   // Exit early if unrolling is disabled. For OptForSize, we pick the loop size
   // as threshold later on.

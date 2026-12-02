@@ -762,6 +762,10 @@ public:
     /// Don't allow loop unrolling to simulate more than this number of
     /// iterations when checking full unroll profitability
     unsigned MaxIterationsCountToAnalyze = 10;
+    /// When checking full unroll profitability of a loop that contains other
+    /// loops, simulate the inner loops whose trip counts become constant once
+    /// the outer loop is unrolled, instead of giving up.
+    bool AnalyzeLoopNests = false;
     /// Disable runtime unrolling by default for vectorized loops.
     bool UnrollVectorizedLoop = false;
     /// Don't allow runtime unrolling if expanding the trip count takes more

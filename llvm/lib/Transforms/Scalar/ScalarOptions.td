@@ -403,6 +403,10 @@ defm : OptionalValueField<"unroll-full-max-count", "unsigned",
   "Set the max unroll count for full unrolling, for testing purposes">;
 defm : OptionalValueField<"unroll-max-count", "unsigned",
   "Set the max unroll count for partial and runtime unrolling, fortesting purposes">;
+defm : OptionalBoolField<"unroll-analyze-loop-nests",
+  "When checking full unroll profitability of a loop that contains other loops, simulate the inner loops whose trip counts become constant once the outer loop is unrolled">;
+defm : ValueField<"unroll-max-nest-insts-to-analyze", "unsigned", "2048",
+  "Don't allow loop unrolling to simulate more than this many instructions when checking full unroll profitability of a loop nest">;
 defm : OptionalValueField<"unroll-max-iteration-count-to-analyze", "unsigned",
   "Don't allow loop unrolling to simulate more than this number of iterations when checking full unroll profitability">;
 defm : ValueField<"unroll-max-nest-loops", "unsigned", "128",
