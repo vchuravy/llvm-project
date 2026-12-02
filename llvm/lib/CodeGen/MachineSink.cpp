@@ -68,6 +68,20 @@ using namespace llvm;
 
 #define DEBUG_TYPE "machine-sink"
 
+static cl::opt<bool> SinkPDomGroup(
+    "machine-sink-pdom-group",
+    cl::desc("When sinking into a post-dominating block that has no use of "
+             "the instruction, require that sinking it together with the "
+             "instructions that only feed it does not extend more live "
+             "ranges than it shortens"),
+    cl::init(false), cl::Hidden);
+
+static cl::opt<unsigned> SinkPDomGroupMaxSize(
+    "machine-sink-pdom-group-max-size",
+    cl::desc("Maximum number of instructions in a sink group; larger groups "
+             "are sunk as without -machine-sink-pdom-group"),
+    cl::init(256), cl::Hidden);
+
 static cl::opt<bool> UseBlockFreqInfo(
     "machine-sink-bfi",
     cl::desc("Use block frequency info to find successors to sink"),
@@ -222,6 +236,8 @@ private:
   aggressivelySinkIntoCycle(CycleRef Cycle, MachineInstr &I,
                             DenseMap<SinkItem, MachineInstr *> &SunkInstrs);
 
+  bool isProfitableToSinkGroup(MachineInstr &MI, MachineBasicBlock *MBB,
+                               MachineBasicBlock *SuccToSinkTo);
   bool isProfitableToSinkTo(Register Reg, MachineInstr &MI,
                             MachineBasicBlock *MBB,
                             MachineBasicBlock *SuccToSinkTo,
@@ -1194,6 +1210,128 @@ bool MachineSinking::registerPressureExceedsLimit(
   return false;
 }
 
+/// MI would be sunk from MBB into SuccToSinkTo, which post-dominates MBB and
+/// has no use of MI's defs. Such a sink executes MI no less often; it only
+/// changes live ranges: MI's defs are no longer live across the region it
+/// passes, but its operands may now be. MachineSink moves an expression one
+/// instruction per step, each feeder following its user one block behind, so
+/// decide for the group G = MI plus the instructions (in MBB or, still lagging,
+/// in a block dominating it) whose defs are only read inside G and that can be
+/// sunk. G is profitable to sink if the registers it reads from outside that
+/// are not live into SuccToSinkTo anyway do not outnumber MI's defs.
+bool MachineSinking::isProfitableToSinkGroup(MachineInstr &MI,
+                                             MachineBasicBlock *MBB,
+                                             MachineBasicBlock *SuccToSinkTo) {
+  // Can I be sunk along with the group (if all its defs are read there)?
+  auto Movable = [&](MachineInstr &I) {
+    bool SawStore = true; // only loads that no store can clobber
+    if (I.isPHI() || I.isDebugOrPseudoInstr() || I.isConvergent() ||
+        !I.isSafeToMove(SawStore) || !TII->shouldSink(I))
+      return false;
+    for (const MachineOperand &MO : I.operands()) {
+      if (!MO.isReg() || !MO.getReg() || !MO.getReg().isPhysical())
+        continue;
+      if (MO.isDef() && (!MO.isDead() || SuccToSinkTo->isLiveIn(MO.getReg())))
+        return false;
+      if (MO.isUse() && !MRI->isConstantPhysReg(MO.getReg()) &&
+          !TII->isIgnorableUse(I, I.getOperandNo(&MO)))
+        return false;
+    }
+    return true;
+  };
+
+  // Grow the group: a feeder joins once every non-debug use operand of its
+  // defs is read by a member.
+  SmallPtrSet<MachineInstr *, 16> Group;
+  SmallVector<MachineInstr *, 16> Worklist;
+  // Feeder -> (use operands read by members, total use operands; ~0u if the
+  // feeder cannot join).
+  SmallDenseMap<MachineInstr *, std::pair<unsigned, unsigned>, 16> Reads;
+  Group.insert(&MI);
+  Worklist.push_back(&MI);
+  while (!Worklist.empty() && Group.size() < SinkPDomGroupMaxSize) {
+    MachineInstr *Member = Worklist.pop_back_val();
+    for (const MachineOperand &MO : Member->uses()) {
+      if (!MO.isReg() || !MO.getReg().isVirtual())
+        continue;
+      MachineInstr *Def = MRI->getVRegDef(MO.getReg());
+      if (!Def || Group.count(Def))
+        continue;
+      auto [It, New] = Reads.try_emplace(Def, 0, 0);
+      if (New) {
+        if (!Movable(*Def) || (Def->getParent() != MBB &&
+                               !DT->dominates(Def->getParent(), MBB))) {
+          It->second.second = ~0u;
+        } else {
+          for (const MachineOperand &D : Def->defs())
+            if (D.getReg().isVirtual())
+              It->second.second += std::distance(
+                  MRI->use_nodbg_begin(D.getReg()), MRI->use_nodbg_end());
+        }
+      }
+      if (++It->second.first == It->second.second) {
+        Group.insert(Def);
+        Worklist.push_back(Def);
+        if (Group.size() >= SinkPDomGroupMaxSize)
+          break;
+      }
+    }
+  }
+  // Too large to analyze: sink as without the option.
+  if (Group.size() >= SinkPDomGroupMaxSize)
+    return true;
+
+  // Does U leave MBB as well: is it in MBB with none of its defs read there?
+  auto LeavesMBB = [&](MachineInstr &U) {
+    if (U.getParent() != MBB || U.isPHI() || U.isTerminator() ||
+        U.mayStore() || U.hasUnmodeledSideEffects())
+      return false;
+    bool HasDef = false;
+    for (const MachineOperand &D : U.defs()) {
+      if (!D.getReg().isVirtual())
+        return false;
+      HasDef = true;
+      for (MachineInstr &UU : MRI->use_nodbg_instructions(D.getReg()))
+        if (UU.getParent() == MBB)
+          return false;
+    }
+    return HasDef;
+  };
+
+  unsigned Shortened = 0, Extended = 0;
+  for (const MachineOperand &MO : MI.defs())
+    if (MO.getReg().isVirtual())
+      ++Shortened;
+  SmallSet<Register, 8> Inputs;
+  for (MachineInstr *Member : Group) {
+    for (const MachineOperand &MO : Member->uses()) {
+      if (!MO.isReg() || !MO.getReg().isVirtual())
+        continue;
+      Register R = MO.getReg();
+      MachineInstr *Def = MRI->getVRegDef(R);
+      if ((Def && Group.count(Def)) || !Inputs.insert(R).second)
+        continue;
+      // R is live into SuccToSinkTo anyway if another reader is there or
+      // below. A reader that leaves MBB too counts as well: groups that share
+      // inputs (e.g. per-lane address computations from one index vector)
+      // would otherwise each pay for them and none would sink.
+      bool LiveAnyway = false;
+      for (MachineInstr &U : MRI->use_nodbg_instructions(R))
+        if (!Group.count(&U) &&
+            (DT->dominates(SuccToSinkTo, U.getParent()) || LeavesMBB(U))) {
+          LiveAnyway = true;
+          break;
+        }
+      if (!LiveAnyway)
+        ++Extended;
+    }
+  }
+  LLVM_DEBUG(dbgs() << "Sink group of " << Group.size() << " for " << MI
+                    << "  shortened " << Shortened << ", extended " << Extended
+                    << "\n");
+  return Extended <= Shortened;
+}
+
 /// isProfitableToSinkTo - Return true if it is profitable to sink MI.
 bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
                                           MachineBasicBlock *MBB,
@@ -1221,7 +1359,7 @@ bool MachineSinking::isProfitableToSinkTo(Register Reg, MachineInstr &MI,
       NonPHIUse = true;
   }
   if (!NonPHIUse)
-    return true;
+    return !SinkPDomGroup || isProfitableToSinkGroup(MI, MBB, SuccToSinkTo);
 
   // If SuccToSinkTo post dominates then also it may be profitable if MI
   // can further profitably sinked into another block in next round.
