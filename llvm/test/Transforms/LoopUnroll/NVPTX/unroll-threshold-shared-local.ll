@@ -3,7 +3,7 @@
 ; RUN: opt -mtriple=nvptx64-nvidia-cuda -mcpu=sm_70 -passes='loop-unroll<O2>' -S < %s \
 ; RUN:   -nvptx-unroll-threshold-shared-local=0 | FileCheck %s --check-prefixes=CHECK,NOBONUS
 ; RUN: opt -mtriple=nvptx64-nvidia-cuda -mcpu=sm_70 -passes='loop-unroll<O2>' -S < %s \
-; RUN:   -nvptx-unroll-threshold=300 -nvptx-unroll-threshold-shared-local=0 \
+; RUN:   -unroll-threshold=300 -nvptx-unroll-threshold-shared-local=0 \
 ; RUN:   | FileCheck %s --check-prefixes=CHECK,FLAT
 
 ; At O2 the generic full-unroll threshold is 150. NVPTX raises it to 300 for
