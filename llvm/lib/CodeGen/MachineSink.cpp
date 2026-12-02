@@ -78,9 +78,10 @@ static cl::opt<bool> SinkPDomGroup(
 
 static cl::opt<unsigned> SinkPDomGroupMaxSize(
     "machine-sink-pdom-group-max-size",
-    cl::desc("Maximum number of instructions in a sink group; larger groups "
-             "are sunk as without -machine-sink-pdom-group"),
-    cl::init(256), cl::Hidden);
+    cl::desc("Maximum number of instructions in a sink group; the group "
+             "stops growing there and the results of the instructions left "
+             "out count as its inputs"),
+    cl::init(1024), cl::Hidden);
 
 static cl::opt<bool> UseBlockFreqInfo(
     "machine-sink-bfi",
@@ -1215,16 +1216,17 @@ bool MachineSinking::registerPressureExceedsLimit(
 /// changes live ranges: MI's defs are no longer live across the region it
 /// passes, but its operands may now be. MachineSink moves an expression one
 /// instruction per step, each feeder following its user one block behind, so
-/// decide for the group G = MI plus the instructions (in MBB or, still lagging,
-/// in a block dominating it) whose defs are only read inside G and that can be
-/// sunk. G is profitable to sink if the registers it reads from outside that
-/// are not live into SuccToSinkTo anyway do not outnumber MI's defs.
+/// decide for the group G = MI plus the instructions whose defs are only read
+/// inside G and that will follow it: they can be sunk and sit in MBB or,
+/// still lagging, in a block of the same cycle that MBB post-dominates. G is
+/// profitable to sink if the registers it reads from outside that are not
+/// live into SuccToSinkTo anyway do not outnumber MI's defs.
 bool MachineSinking::isProfitableToSinkGroup(MachineInstr &MI,
                                              MachineBasicBlock *MBB,
                                              MachineBasicBlock *SuccToSinkTo) {
-  // Can I be sunk along with the group (if all its defs are read there)?
+  // Can I be sunk at all (loads only if no store can clobber them)?
   auto Movable = [&](MachineInstr &I) {
-    bool SawStore = true; // only loads that no store can clobber
+    bool SawStore = true;
     if (I.isPHI() || I.isDebugOrPseudoInstr() || I.isConvergent() ||
         !I.isSafeToMove(SawStore) || !TII->shouldSink(I))
       return false;
@@ -1240,8 +1242,20 @@ bool MachineSinking::isProfitableToSinkGroup(MachineInstr &MI,
     return true;
   };
 
+  // Will a feeder in block B follow MI? MachineSink does not sink into a
+  // cycle (header), so B must be in MI's cycle, and a lagging feeder only
+  // creeps along blocks that post-dominate it.
+  CycleRef MCycle = CI->getCycle(MBB);
+  auto Follows = [&](MachineInstr &I) {
+    MachineBasicBlock *B = I.getParent();
+    if (B != MBB && (CI->getCycle(B) != MCycle || !PDT->dominates(MBB, B)))
+      return false;
+    return Movable(I);
+  };
+
   // Grow the group: a feeder joins once every non-debug use operand of its
-  // defs is read by a member.
+  // defs is read by a member. At SinkPDomGroupMaxSize members it stops; the
+  // feeders left out are then inputs, which can only make the answer "keep".
   SmallPtrSet<MachineInstr *, 16> Group;
   SmallVector<MachineInstr *, 16> Worklist;
   // Feeder -> (use operands read by members, total use operands; ~0u if the
@@ -1259,8 +1273,7 @@ bool MachineSinking::isProfitableToSinkGroup(MachineInstr &MI,
         continue;
       auto [It, New] = Reads.try_emplace(Def, 0, 0);
       if (New) {
-        if (!Movable(*Def) || (Def->getParent() != MBB &&
-                               !DT->dominates(Def->getParent(), MBB))) {
+        if (!Follows(*Def)) {
           It->second.second = ~0u;
         } else {
           for (const MachineOperand &D : Def->defs())
@@ -1277,14 +1290,13 @@ bool MachineSinking::isProfitableToSinkGroup(MachineInstr &MI,
       }
     }
   }
-  // Too large to analyze: sink as without the option.
-  if (Group.size() >= SinkPDomGroupMaxSize)
-    return true;
 
-  // Does U leave MBB as well: is it in MBB with none of its defs read there?
+  // Does U leave MBB as well: can it be sunk, and is it in MBB with none of
+  // its defs read there? This is a guess about a decision that is made
+  // independently (U's own group may stay); it is what lets groups that share
+  // inputs sink together.
   auto LeavesMBB = [&](MachineInstr &U) {
-    if (U.getParent() != MBB || U.isPHI() || U.isTerminator() ||
-        U.mayStore() || U.hasUnmodeledSideEffects())
+    if (U.getParent() != MBB || U.isTerminator() || !Movable(U))
       return false;
     bool HasDef = false;
     for (const MachineOperand &D : U.defs()) {
@@ -1312,9 +1324,13 @@ bool MachineSinking::isProfitableToSinkGroup(MachineInstr &MI,
       if ((Def && Group.count(Def)) || !Inputs.insert(R).second)
         continue;
       // R is live into SuccToSinkTo anyway if another reader is there or
-      // below. A reader that leaves MBB too counts as well: groups that share
-      // inputs (e.g. per-lane address computations from one index vector)
-      // would otherwise each pay for them and none would sink.
+      // below. A PHI there counts too, although it reads R at the end of its
+      // incoming block: R then stays live along that path, and treating the
+      // remaining edges as extended makes selects (a PHI fed by a value
+      // computed in MBB) compute speculatively. A reader that leaves MBB too
+      // counts as well: groups that share inputs (e.g. per-lane address
+      // computations from one index vector) would otherwise each pay for
+      // them and none would sink.
       bool LiveAnyway = false;
       for (MachineInstr &U : MRI->use_nodbg_instructions(R))
         if (!Group.count(&U) &&
@@ -1322,7 +1338,9 @@ bool MachineSinking::isProfitableToSinkGroup(MachineInstr &MI,
           LiveAnyway = true;
           break;
         }
-      if (!LiveAnyway)
+      // The register allocator can recompute a rematerializable input at
+      // its use instead of keeping it live.
+      if (!LiveAnyway && !(Def && TII->isTriviallyReMaterializable(*Def)))
         ++Extended;
     }
   }
