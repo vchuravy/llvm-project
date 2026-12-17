@@ -4381,6 +4381,7 @@ struct StoreOpConversion : public fir::FIROpConversion<fir::StoreOp> {
               store.getAccessGroups())
         storeOp.setAccessGroups(*optionalAccessGroups);
 
+      storeOp->setDiscardableAttrs(store->getDiscardableAttrDictionary());
       newOp = storeOp;
     }
     if (std::optional<mlir::ArrayAttr> optionalTag = store.getTbaa())
